@@ -19,9 +19,20 @@ pub fn similarity_sketch(data: &[u8]) -> u64 {
     u64::from_le_bytes(mins)
 }
 pub fn similarity_score(a: u64, b: u64) -> u32 {
-    64 - (a ^ b).count_ones()
+    let ba = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut matched_bands = 0u32;
+    for i in 0..8 {
+        if ba[i] == bb[i] {
+            matched_bands += 1;
+        }
+    }
+    if matched_bands >= 3 {
+        48 + matched_bands * 2
+    } else {
+        matched_bands * 8
+    }
 }
-
 pub fn encode_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
     let max_pref = base.len().min(target.len());
     let mut pref = 0;
@@ -94,4 +105,5 @@ pub fn should_use_patch(base_len: usize, target_len: usize, delta: &[u8]) -> boo
     let max_ratio_pct = if ops > 64 { 35 } else if base_len > 128 * 1024 { 45 } else { 55 };
     delta.len() * 100 <= target_len * max_ratio_pct
 }
+
 
