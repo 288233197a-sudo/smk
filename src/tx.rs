@@ -1,25 +1,34 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn is_pid_alive(pid: u32) -> bool {
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn is_smk_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{}", pid)).exists()
+        let comm = PathBuf::from(format!("/proc/{}/comm", pid));
+        if let Ok(name) = fs::read_to_string(comm) {
+            return name.trim().contains("smk");
+        }
+        false
     }
     #[cfg(windows)]
     {
         if let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
             .output()
         {
-            let s = String::from_utf8_lossy(&out.stdout);
-            return s.contains(&pid.to_string());
+            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return s.contains(&format!("\"{}\"", pid)) && s.contains("smk");
         }
-        true
+        false
     }
 }
 
@@ -33,16 +42,21 @@ impl RepoLock {
         for attempt in 0..40 {
             match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
                 Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
+                    let _ = write!(f, "{}:{}", std::process::id(), now_secs());
                     let _ = f.sync_all();
                     return Ok(Self { path: lock_path });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     if let Ok(raw) = fs::read_to_string(&lock_path) {
-                        if let Ok(owner_pid) = raw.trim().parse::<u32>() {
-                            if owner_pid != std::process::id() && !is_pid_alive(owner_pid) {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
+                        let mut parts = raw.trim().split(':');
+                        if let Some(pid_str) = parts.next() {
+                            if let Ok(owner_pid) = pid_str.parse::<u32>() {
+                                let ts = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                let expired = ts > 0 && now_secs().saturating_sub(ts) > 3600;
+                                if owner_pid != std::process::id() && (!is_smk_pid_alive(owner_pid) || expired) {
+                                    let _ = fs::remove_file(&lock_path);
+                                    continue;
+                                }
                             }
                         }
                     }

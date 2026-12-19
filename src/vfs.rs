@@ -147,12 +147,20 @@ fn handle_dav(repo: &Path, root_hash: &[u8; 32], mut stream: TcpStream) -> io::R
     }
 
     let (start, len, status_line, content_range) = match range_hdr {
-        Some((s, end_opt)) if s < file_size => {
-            let e = end_opt.unwrap_or(file_size - 1).min(file_size - 1);
+        Some((s, end_opt)) => {
+            let e = end_opt.unwrap_or(file_size.saturating_sub(1)).min(file_size.saturating_sub(1));
+            if file_size == 0 || s >= file_size || e < s {
+                let err_hdr = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    file_size
+                );
+                stream.write_all(err_hdr.as_bytes())?;
+                return stream.flush();
+            }
             let l = e - s + 1;
             (s, l, "HTTP/1.1 206 Partial Content", format!("Content-Range: bytes {}-{}/{}\r\n", s, e, file_size))
         }
-        _ => (0, file_size, "HTTP/1.1 200 OK", String::new()),
+        None => (0, file_size, "HTTP/1.1 200 OK", String::new()),
     };
 
     let hdr = format!(
@@ -190,4 +198,5 @@ pub fn cmd_mount(repo: &Path, rev: &str, port: u16) -> io::Result<()> {
     }
     Ok(())
 }
+
 

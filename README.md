@@ -87,3 +87,9 @@ MIT OR Apache-2.0
 * **Storage Analytics, Timeline & Artifact Registry (`smk stats` / `smk web`):** Cached `O(1)` deduplication analytics, interactive epoch timelines, and direct artifact downloads via `/artifacts/<tag>`.
 
 
+
+## v26.4.2 Highlights
+
+* **SMK Object Federation (`smk federate`):** Connect multiple independent CAS repositories (`federate add / list / sync --verify`) into a unified object pool with transparent chunk fallback and end-to-end `SHA-256` verification.
+* **PID-Reuse Safe `RepoLock` & Atomic `MoveFileExW`:** Verifies process identity and timestamps in `repo.lock` alongside zero-gap atomic file replacement on Windows and Unix.
+* **Strict WebDAV Range Compliance:** Returns proper `HTTP 416 Range Not Satisfiable` responses for out-of-bounds or inverted byte ranges.

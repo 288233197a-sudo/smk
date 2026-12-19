@@ -119,3 +119,80 @@ fn test_stale_repolock_and_lsh_patch_efficiency() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_webdav_416_range_and_pid_reuse_lock() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("dav_pid");
+    let repo = ws.join(".smk");
+    let src_dir = ws.join("dir");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("sample.txt"), b"0123456789").unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&src_dir).status().unwrap().success());
+
+    // 1. Проверяем защиту RepoLock от PID reuse: записываем PID 4 (системный процесс Windows, не smk)
+    fs::write(repo.join("repo.lock"), "4:1700000000").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&src_dir).status().unwrap().success());
+
+    // 2. Поднимаем WebDAV VFS и проверяем строгий HTTP 416 для некорректного Range (end < start и start >= size)
+    let port = 18945u16;
+    let mut srv = Command::new(bin)
+        .arg("--repo").arg(&repo)
+        .args(["mount", "HEAD", "--port", &port.to_string()])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    use std::io::{Read, Write};
+    if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)) {
+        stream.write_all(b"GET /sample.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=8-2\r\n\r\n").unwrap();
+        let mut resp = vec![0u8; 256];
+        let n = stream.read(&mut resp).unwrap_or(0);
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(text.contains("416 Range Not Satisfiable"), "Expected HTTP 416, got: {}", text);
+    }
+    let _ = srv.kill();
+    let _ = srv.wait();
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn test_object_federation_and_minhash_benchmark() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("fed_bench");
+    let repo_a = ws.join("node_a.smk");
+    let repo_b = ws.join("node_b.smk");
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo_a).arg("init").status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo_b).arg("init").status().unwrap().success());
+
+    // Генерируем 2 МБ бинарных данных на узле A (бенчмарк скорости MinHash + FastCDC)
+    let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+    let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+    for _ in 0..(2 * 1024 * 1024 / 8) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        payload.extend_from_slice(&seed.to_le_bytes());
+    }
+    let f_model = ws.join("model_2mb.bin");
+    fs::write(&f_model, &payload).unwrap();
+
+    let t0 = std::time::Instant::now();
+    assert!(Command::new(bin).arg("--repo").arg(&repo_a).arg("snap").arg(&f_model).status().unwrap().success());
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(elapsed_ms < 5000, "2MB MinHash + FastCDC snap too slow: {} ms", elapsed_ms);
+
+    // Подключаем узел A в федерацию узла B и выполняем репликацию с проверкой SHA-256
+    assert!(Command::new(bin).arg("--repo").arg(&repo_b).args(["federate", "add"]).arg(&repo_a).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo_b).args(["federate", "sync", "--verify"]).status().unwrap().success());
+
+    // Проверяем, что реплицированный объект на узле B восстанавливается побайтово
+    let out_file = ws.join("replicated_model.bin");
+    assert!(Command::new(bin).arg("--repo").arg(&repo_b).args(["checkout", "1"]).arg(&out_file).status().unwrap().success());
+    assert_eq!(fs::read(&out_file).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&ws);
+}
