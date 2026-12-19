@@ -89,7 +89,6 @@ fn inspect_tree_stream<R: Read>(r: &mut R, target: Option<&str>, max_prev: usize
         files.push((path, content));
     }
     */
-}
 
 // Безопасный конструктор HTML-тегов без угловых скобок в литералах
 fn h(tag: &str, attrs: &str, inner: &str) -> String {
@@ -496,5 +495,6 @@ let _ = handle_client(repo, stream);
 }
 Ok(())
 }
+
 
 
