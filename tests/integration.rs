@@ -535,7 +535,7 @@ fn test_crisscross_recursive_merge_and_crash_before_commit_parents_rollback() {
     // Второй перекрёстный merge: переключаемся на branch_b (v2) и вливаем v3 -> v5 (родители v2, v3)
     // Теперь между main (v4) и branch_b (v5) сразу ДВА лучших общих предка: v2 и v3 (criss-cross)!
     assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "branch_b", "-s"]).status().unwrap().success());
-    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "main~1"]).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "v3"]).status().unwrap().success());
 
     // Меняем b.txt на branch_b (v6) и делаем финальный criss-cross merge в main (v4)
     fs::write(dir.join("a.txt"), b"from_a\n").unwrap();
@@ -582,3 +582,4 @@ fn test_crisscross_recursive_merge_and_crash_before_commit_parents_rollback() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
