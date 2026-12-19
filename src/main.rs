@@ -197,10 +197,39 @@ pub fn map_pack(repo: &Path) -> io::Result<Option<Mmap>> {
     Ok(Some(unsafe { Mmap::map(&file)? }))
 }
 
+pub const COMPRESSED_FLAG: u32 = 0x8000_0000;
+
+pub fn decode_cas_bytes(raw: &[u8], is_compressed: bool) -> io::Result<Vec<u8>> {
+    if !is_compressed {
+        return Ok(raw.to_vec());
+    }
+    use flate2::read::DeflateDecoder;
+    let mut dec = DeflateDecoder::new(raw);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+pub fn maybe_compress_chunk(chunk: &[u8]) -> (Vec<u8>, bool) {
+    if chunk.len() < 128 || chunk.len() > 16384 {
+        return (Vec::new(), false);
+    }
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(chunk.len() / 2), Compression::fast());
+    if enc.write_all(chunk).is_ok() {
+        if let Ok(comp) = enc.finish() {
+            if comp.len() + 16 < (chunk.len() * 85) / 100 {
+                return (comp, true);
+            }
+        }
+    }
+    (Vec::new(), false)
+}
 #[inline]
 pub fn slice_entry<'a>(mmap: &'a Mmap, entry: CasEntry) -> io::Result<&'a [u8]> {
     let start = entry.offset as usize;
-    let end = start + entry.len as usize;
+    let end = start + ((entry.len & !COMPRESSED_FLAG) as usize);
     mmap.get(start..end)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "CAS offset out of bounds"))
 }
@@ -255,26 +284,36 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
     ingest_stream_with_parent(repo, reader, base, None, message)
 }
 
-pub fn ingest_stream_with_parent<R: Read>(repo: &Path, reader: R, base: Option<u32>, second_parent: Option<u32>, message: &str) -> io::Result<u32> {
-    let tx = tx::TxGuard::begin(repo)?;
+pub fn ingest_stream_with_parent<R: Read>(
+    repo: &Path,
+    reader: R,
+    base: Option<u32>,
+    second_parent: Option<u32>,
+    message: &str,
+) -> io::Result<u32> {
+    use std::io::{Seek, SeekFrom};
+    let tx = crate::tx::TxGuard::begin(repo)?;
     let mut index = load_index(repo)?;
     let mut r = Refs::load(repo)?;
     let versions = get_versions(repo)?;
     let epoch_id = versions.last().copied().unwrap_or(0) + 1;
     let base_id = base.unwrap_or_else(|| r.branches.get(&r.head).copied().unwrap_or(0));
 
-    let existing_mmap = map_pack(repo)?;
     let mut base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
     let mut lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = std::array::from_fn(|_| HashMap::new());
-    let mut base_hashes_set: HashSet<[u8; 32]> = HashSet::new();
+    let mut scratch_buf = Vec::new();
 
-    if base_id > 0 && mask_path(repo, base_id).exists() {
+    if base_id > 0 && mask_path(repo, base_id).exists() && repo.join("cas.pack").exists() {
         let base_m = Smask::from_file(&mask_path(repo, base_id))?;
-        if let Some(ref mmap) = existing_mmap {
-            for (h, entry) in base_m.dict {
-                base_hashes_set.insert(h);
-                let slice = slice_entry(mmap, entry)?;
-                let sk = similarity_sketch(slice);
+        let mut pack_r = File::open(repo.join("cas.pack"))?;
+        for (h, entry) in base_m.dict {
+            let disk_len = (entry.len & !COMPRESSED_FLAG) as usize;
+            if disk_len >= 512 {
+                scratch_buf.resize(disk_len, 0);
+                pack_r.seek(SeekFrom::Start(entry.offset))?;
+                pack_r.read_exact(&mut scratch_buf)?;
+                let decoded = decode_cas_bytes(&scratch_buf, (entry.len & COMPRESSED_FLAG) != 0)?;
+                let sk = similarity_sketch(&decoded);
                 let idx = base_candidates.len();
                 base_candidates.push((h, entry, sk));
                 for band in 0..4 {
@@ -284,130 +323,166 @@ pub fn ingest_stream_with_parent<R: Read>(repo: &Path, reader: R, base: Option<u
             }
         }
     }
+    scratch_buf.clear();
+    scratch_buf.shrink_to_fit();
 
-    let mut cdc = FastCdc::new(reader);
-    let mut full_hasher = Sha256::new();
-    let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
-    let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
-    let mut referenced_bases: HashSet<[u8; 32]> = HashSet::new();
-    let mut instructions: Vec<Inst> = Vec::new();
-
-    // True O(1) RAM: stream new chunks directly to cas.pack on disk via BufWriter
     let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
     let mut pack_offset = pack_file.metadata()?.len();
-    let mut pack_writer = BufWriter::with_capacity(MAX_CHUNK * 2, pack_file);
-    let (mut new_b, mut dedup_b, mut patch_count, mut patch_bytes) = (0u64, 0u64, 0usize, 0usize);
+    let mut pack_writer = BufWriter::with_capacity(64 * 1024, pack_file);
+    let mut pack_reader = File::open(repo.join("cas.pack")).ok();
 
+    let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
+    let mut instructions: Vec<Inst> = Vec::new();
+    let mut total_hasher = Sha256::new();
+
+    let mut new_b = 0u64;
+    let mut dedup_b = 0u64;
+    let mut patch_count = 0usize;
+    let mut patch_bytes = 0usize;
+
+    let mut cdc = FastCdc::new(reader);
     while let Some(chunk) = cdc.next_chunk()? {
-        full_hasher.update(&chunk);
-        let hash: [u8; 32] = Sha256::digest(&chunk).into();
+        total_hasher.update(&chunk);
+        let h: [u8; 32] = Sha256::digest(&chunk).into();
 
-        if let Some(&existing) = index.get(&hash) {
+        if let Some(&d_idx) = dict_map.get(&h) {
+            instructions.push(Inst::Keep(d_idx));
             dedup_b += chunk.len() as u64;
-            referenced_bases.insert(hash);
-            let idx = *dict_map.entry(hash).or_insert_with(|| {
-                let i = dict_list.len() as u32;
-                dict_list.push((hash, existing));
-                i
-            });
-            instructions.push(Inst::Keep(idx));
             continue;
         }
 
-        let chunk_sketch = similarity_sketch(&chunk);
-        let mut best_patch: Option<([u8; 32], CasEntry, Vec<u8>)> = None;
+        if let Some(&entry) = index.get(&h) {
+            let d_idx = dict_list.len() as u32;
+            dict_map.insert(h, d_idx);
+            dict_list.push((h, entry));
+            instructions.push(Inst::Keep(d_idx));
+            dedup_b += chunk.len() as u64;
+            continue;
+        }
 
-        if let Some(ref mmap) = existing_mmap {
-            let mut seen_cand = HashSet::new();
-            let mut top_cands: Vec<(u32, usize)> = Vec::new();
-            for band in 0..4 {
-                let key = ((chunk_sketch >> (band * 16)) & 0xFFFF) as u16;
-                if let Some(bucket) = lsh_buckets[band].get(&key) {
-                    for &c_idx in bucket.iter().take(16) {
-                        if seen_cand.insert(c_idx) {
-                            let score = similarity_score(chunk_sketch, base_candidates[c_idx].2);
-                            if score >= 48 {
-                                top_cands.push((score, c_idx));
+        let mut matched_patch: Option<(u32, Vec<u8>)> = None;
+        if chunk.len() >= 512 && !base_candidates.is_empty() {
+            if let Some(ref mut pr) = pack_reader {
+                let sk = similarity_sketch(&chunk);
+                let mut seen = HashSet::new();
+                let mut best_cand: Option<usize> = None;
+                let mut best_dist = u32::MAX;
+
+                for band in 0..4 {
+                    let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
+                    if let Some(list) = lsh_buckets[band].get(&key) {
+                        for &cand_idx in list {
+                            if seen.insert(cand_idx) {
+                                let dist = (sk ^ base_candidates[cand_idx].2).count_ones();
+                                if dist <= 18 && dist < best_dist {
+                                    best_dist = dist;
+                                    best_cand = Some(cand_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ci) = best_cand {
+                    let (base_h, entry, base_sk) = base_candidates[ci];
+                    if similarity_score(base_sk, sk) >= 16 {
+                        let disk_len = (entry.len & !COMPRESSED_FLAG) as usize;
+                        scratch_buf.resize(disk_len, 0);
+                        if pr.seek(SeekFrom::Start(entry.offset)).is_ok() && pr.read_exact(&mut scratch_buf).is_ok() {
+                            if let Ok(base_decoded) = decode_cas_bytes(&scratch_buf, (entry.len & COMPRESSED_FLAG) != 0) {
+                                let delta = encode_delta(&base_decoded, &chunk);
+                                if should_use_patch(base_decoded.len(), chunk.len(), &delta) {
+                                    let d_idx = if let Some(&idx) = dict_map.get(&base_h) {
+                                        idx
+                                    } else {
+                                        let idx = dict_list.len() as u32;
+                                        dict_map.insert(base_h, idx);
+                                        dict_list.push((base_h, entry));
+                                        idx
+                                    };
+                                    matched_patch = Some((d_idx, delta));
+                                }
                             }
                         }
                     }
                 }
             }
-            top_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (_, c_idx) in top_cands.into_iter().take(3) {
-                let (b_hash, b_entry, _) = &base_candidates[c_idx];
-                let b_slice = slice_entry(mmap, *b_entry)?;
-                let delta = encode_delta(b_slice, &chunk);
-                if should_use_patch(b_slice.len(), chunk.len(), &delta) {
-                    if best_patch.as_ref().map_or(true, |(_, _, d)| delta.len() < d.len()) {
-                        best_patch = Some((*b_hash, *b_entry, delta));
-                    }
-                }
-            }
         }
 
-        if let Some((b_hash, b_entry, delta)) = best_patch {
-            referenced_bases.insert(b_hash);
+        if let Some((d_idx, delta)) = matched_patch {
             patch_count += 1;
             patch_bytes += delta.len();
-            dedup_b += chunk.len().saturating_sub(delta.len()) as u64;
+            dedup_b += (chunk.len() as u64).saturating_sub(delta.len() as u64);
+            instructions.push(Inst::Patch { base_idx: d_idx, delta });
+        } else {
+            let (comp, is_comp) = maybe_compress_chunk(&chunk);
+            let payload: &[u8] = if is_comp { &comp } else { &chunk };
+            let stored_len = if is_comp {
+                (payload.len() as u32) | COMPRESSED_FLAG
+            } else {
+                payload.len() as u32
+            };
+            pack_writer.write_all(payload)?;
+            let entry = CasEntry {
+                offset: pack_offset,
+                len: stored_len,
+            };
+            pack_offset += payload.len() as u64;
+            new_b += payload.len() as u64;
 
-            let base_idx = *dict_map.entry(b_hash).or_insert_with(|| {
-                let i = dict_list.len() as u32;
-                dict_list.push((b_hash, b_entry));
-                i
-            });
-            instructions.push(Inst::Patch { base_idx, delta });
-            continue;
+            index.insert(h, entry);
+            let d_idx = dict_list.len() as u32;
+            dict_map.insert(h, d_idx);
+            dict_list.push((h, entry));
+            instructions.push(Inst::Keep(d_idx));
         }
-
-        let entry = CasEntry {
-            offset: pack_offset,
-            len: chunk.len() as u32,
-        };
-        pack_offset += chunk.len() as u64;
-        pack_writer.write_all(&chunk)?;
-        index.insert(hash, entry);
-        new_b += chunk.len() as u64;
-        referenced_bases.insert(hash);
-
-        let idx = *dict_map.entry(hash).or_insert_with(|| {
-            let i = dict_list.len() as u32;
-            dict_list.push((hash, entry));
-            i
-        });
-        instructions.push(Inst::Keep(idx));
     }
 
     pack_writer.flush()?;
     drop(pack_writer);
-    drop(existing_mmap);
+    save_index(repo, &index)?;
 
- save_index(repo, &index)?;
-let drops: Vec<[u8; 32]> = base_hashes_set
-.into_iter()
-.filter(|h| !referenced_bases.contains(h))
-.collect();
-let smask = Smask {
-epoch_id,
-base_epoch_id: base_id,
-target_sha256: full_hasher.finalize().into(),
-dict: dict_list,
-instructions,
-drops,
-};
-let bytes = smask.to_bytes();
-tx::atomic_write(&mask_path(repo, epoch_id), &bytes)?;
-let cur_branch = r.head.clone();
-r.branches.insert(cur_branch.clone(), epoch_id);
-r.save(repo)?;
-refs::append_meta_stats(repo, epoch_id, &cur_branch, message, new_b + dedup_b + (patch_bytes as u64), patch_count, patch_bytes as u64, new_b)?;
-eprintln!(
-"[smk] [{}] v{} | mask: {} B | new: {} B | patch: {} ({} B) | dedup: {} B",
-cur_branch, epoch_id, bytes.len(), new_b, patch_count, patch_bytes, dedup_b
-);
-if let Some(p2) = second_parent { refs::record_merge_parent(repo, epoch_id, p2)?; }
-tx.commit()?;
+    let target_sha256: [u8; 32] = total_hasher.finalize().into();
+    let smask = Smask {
+        epoch_id,
+        base_epoch_id: base_id,
+        target_sha256,
+        dict: dict_list,
+        instructions,
+        drops: Vec::new(),
+    };
+    let mask_bytes = smask.to_bytes();
+    crate::tx::atomic_write(&mask_path(repo, epoch_id), &mask_bytes)?;
+
+    let cur_branch = r.head.clone();
+    r.branches.insert(cur_branch.clone(), epoch_id);
+    r.save(repo)?;
+    refs::append_meta_stats(
+        repo,
+        epoch_id,
+        &cur_branch,
+        message,
+        new_b + dedup_b + (patch_bytes as u64),
+        patch_count,
+        patch_bytes as u64,
+        new_b,
+    )?;
+    if let Some(p2) = second_parent {
+        refs::record_merge_parent(repo, epoch_id, p2)?;
+    }
+    tx.commit()?;
+
+    eprintln!(
+        "[smk] [{}] v{} | mask: {} B | new: {} B | patch: {} ({} B) | dedup: {} B",
+        cur_branch,
+        epoch_id,
+        mask_bytes.len(),
+        new_b,
+        patch_count,
+        patch_bytes,
+        dedup_b
+    );
     Ok(epoch_id)
 }
 pub fn stream_to_writer<W: Write>(repo: &Path, version: u32, writer: &mut W) -> io::Result<()> {
@@ -966,6 +1041,11 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
+
+
+
 
 
 

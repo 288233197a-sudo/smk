@@ -62,20 +62,34 @@ fn read_u64_s(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
     Ok(u64::from_le_bytes(read_exact_s(buf, pos, 8)?.try_into().unwrap()))
 }
 
+fn register_existing_ref<W: Write>(ctx: &mut DagBuildCtx<'_, W>, hash: [u8; 32], entry: CasEntry) {
+    ctx.dict_map.entry(hash).or_insert_with(|| {
+        let idx = ctx.dict_list.len() as u32;
+        ctx.dict_list.push((hash, entry));
+        idx
+    });
+}
 fn store_blob<W: Write>(ctx: &mut DagBuildCtx<'_, W>, data: &[u8]) -> io::Result<[u8; 32]> {
     let hash: [u8; 32] = Sha256::digest(data).into();
     let entry = if let Some(&existing) = ctx.index.get(&hash) {
         ctx.dedup_b += data.len() as u64;
         existing
     } else {
+        let (comp, is_comp) = crate::maybe_compress_chunk(data);
+        let payload: &[u8] = if is_comp { &comp } else { data };
+        let stored_len = if is_comp {
+            (payload.len() as u32) | crate::COMPRESSED_FLAG
+        } else {
+            payload.len() as u32
+        };
         let e = CasEntry {
             offset: *ctx.pack_offset,
-            len: data.len() as u32,
+            len: stored_len,
         };
-        *ctx.pack_offset += data.len() as u64;
-        ctx.pack_writer.write_all(data)?;
+        *ctx.pack_offset += payload.len() as u64;
+        ctx.pack_writer.write_all(payload)?;
         ctx.index.insert(hash, e);
-        ctx.new_b += data.len() as u64;
+        ctx.new_b += payload.len() as u64;
         e
     };
 
@@ -87,15 +101,6 @@ fn store_blob<W: Write>(ctx: &mut DagBuildCtx<'_, W>, data: &[u8]) -> io::Result
 
     Ok(hash)
 }
-
-fn register_existing_ref<W: Write>(ctx: &mut DagBuildCtx<'_, W>, hash: [u8; 32], entry: CasEntry) {
-    ctx.dict_map.entry(hash).or_insert_with(|| {
-        let idx = ctx.dict_list.len() as u32;
-        ctx.dict_list.push((hash, entry));
-        idx
-    });
-}
-
 fn build_file_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, path: &Path) -> io::Result<([u8; 32], u64)> {
     let file = File::open(path)?;
     let mut cdc = crate::FastCdc::new(file);
@@ -184,7 +189,97 @@ fn build_file_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, path: &Path) -> io::R
     Ok((node_hash, total_size))
 }
 
-fn build_tree_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, dir: &Path) -> io::Result<([u8; 32], u64)> {
+fn path_hash64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn load_stat_cache(repo: &Path) -> HashMap<u64, (u64, u128, [u8; 32])> {
+    let mut map = HashMap::new();
+    if let Ok(raw) = fs::read_to_string(repo.join("stat_cache.tsv")) {
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() == 4 {
+                if let (Ok(ph), Ok(sz), Ok(mt), Ok(hb)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u128>(),
+                    hex_to_32(parts[3]),
+                ) {
+                    map.insert(ph, (sz, mt, hb));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_stat_cache(repo: &Path, cache: &HashMap<u64, (u64, u128, [u8; 32])>) -> io::Result<()> {
+    let mut out = String::with_capacity(cache.len() * 88);
+    for (ph, (sz, mt, h)) in cache {
+        let hex: String = h.iter().map(|b| format!("{:02x}", b)).collect();
+        out.push_str(&format!("{}\t{}\t{}\t{}\n", ph, sz, mt, hex));
+    }
+    crate::tx::atomic_write(&repo.join("stat_cache.tsv"), out.as_bytes())
+}
+
+fn hex_to_32(s: &str) -> Result<[u8; 32], ()> {
+    if s.len() != 64 {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
+}
+
+fn build_file_node_cached<W: Write>(
+    ctx: &mut DagBuildCtx<'_, W>,
+    file_path: &Path,
+    meta: &fs::Metadata,
+    rel_key: u64,
+    stat_cache: &mut HashMap<u64, (u64, u128, [u8; 32])>,
+) -> io::Result<([u8; 32], u64)> {
+    let sz = meta.len();
+    let mt = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    if mt > 0 {
+        if let Some(&(c_sz, c_mt, c_hash)) = stat_cache.get(&rel_key) {
+            if c_sz == sz && c_mt == mt {
+                if let Some(&entry) = ctx.index.get(&c_hash) {
+                    ctx.dedup_b += sz;
+                    ctx.dict_map.entry(c_hash).or_insert_with(|| {
+                        let idx = ctx.dict_list.len() as u32;
+                        ctx.dict_list.push((c_hash, entry));
+                        idx
+                    });
+                    return Ok((c_hash, sz));
+                }
+            }
+        }
+    }
+    let (h, real_sz) = build_file_node(ctx, file_path)?;
+    if mt > 0 {
+        stat_cache.insert(rel_key, (real_sz, mt, h));
+    }
+    Ok((h, real_sz))
+}
+
+fn build_tree_node<W: Write>(
+    ctx: &mut DagBuildCtx<'_, W>,
+    root: &Path,
+    dir: &Path,
+    stat_cache: &mut HashMap<u64, (u64, u128, [u8; 32])>,
+) -> io::Result<([u8; 32], u64)> {
     let mut dir_entries: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
     dir_entries.sort_by_key(|e| e.file_name());
 
@@ -203,11 +298,12 @@ fn build_tree_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, dir: &Path) -> io::Re
             continue;
         }
         if meta.is_dir() {
-            let (sub_hash, sub_size) = build_tree_node(ctx, &path)?;
+            let (sub_hash, sub_size) = build_tree_node(ctx, root, &path, stat_cache)?;
             total_size += sub_size;
             nodes.push(DagEntry { is_dir: true, name, hash: sub_hash, size: sub_size });
         } else if meta.is_file() {
-            let (file_hash, file_size) = build_file_node(ctx, &path)?;
+            let rel_str = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let (file_hash, file_size) = build_file_node_cached(ctx, &path, &meta, path_hash64(&rel_str), stat_cache)?;
             total_size += file_size;
             nodes.push(DagEntry { is_dir: false, name, hash: file_hash, size: file_size });
         }
@@ -231,7 +327,6 @@ fn build_tree_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, dir: &Path) -> io::Re
     let tree_hash = store_blob(ctx, &tree_buf)?;
     Ok((tree_hash, total_size))
 }
-
 pub fn ingest_dir_dag(repo: &Path, root_dir: &Path, base: Option<u32>, message: &str) -> io::Result<u32> {
     ingest_dir_dag_with_parent(repo, root_dir, base, None, message)
 }
@@ -244,48 +339,30 @@ pub fn ingest_dir_dag_with_parent(repo: &Path, root_dir: &Path, base: Option<u32
     let epoch_id = versions.last().copied().unwrap_or(0) + 1;
     let base_id = base.unwrap_or_else(|| r.branches.get(&r.head).copied().unwrap_or(0));
 
-    let existing_mmap = crate::map_pack(repo)?;
-    let mut base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
-    let mut lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = std::array::from_fn(|_| HashMap::new());
-
-    if base_id > 0 && crate::mask_path(repo, base_id).exists() {
-        let base_m = Smask::from_file(&crate::mask_path(repo, base_id))?;
-        if let Some(ref mmap) = existing_mmap {
-            for (h, entry) in base_m.dict {
-                if entry.len >= 512 {
-                    let slice = crate::slice_entry(mmap, entry)?;
-                    let sk = similarity_sketch(slice);
-                    let idx = base_candidates.len();
-                    base_candidates.push((h, entry, sk));
-  for band in 0..4 {
-let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
-lsh_buckets[band].entry(key).or_default().push(idx);
-}
-}
-}
-}
-}
-let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
-let mut pack_offset = pack_file.metadata()?.len();
-let mut pack_writer = BufWriter::with_capacity(512 * 1024, pack_file);
-let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
-let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
-let mut ctx = DagBuildCtx {
-index: &mut index,
-pack_offset: &mut pack_offset,
-pack_writer: &mut pack_writer,
-dict_map: &mut dict_map,
-dict_list: &mut dict_list,
-existing_mmap: existing_mmap.as_ref(),
-base_candidates: &base_candidates,
-lsh_buckets: &lsh_buckets,
+    let base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
+    let lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = std::array::from_fn(|_| HashMap::new());
+    let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
+    let mut pack_offset = pack_file.metadata()?.len();
+    let mut pack_writer = BufWriter::with_capacity(64 * 1024, pack_file);
+    let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
+    let mut ctx = DagBuildCtx {
+        index: &mut index,
+        pack_offset: &mut pack_offset,
+        pack_writer: &mut pack_writer,
+        dict_map: &mut dict_map,
+        dict_list: &mut dict_list,
+        existing_mmap: None,
+        base_candidates: &base_candidates,
+       lsh_buckets: &lsh_buckets,
 new_b: 0,
 dedup_b: 0,
 patch_cnt: 0,
 patch_b: 0,
 };
-let (root_hash, logical_size) = build_tree_node(&mut ctx, root_dir)?;
-let mut root_descriptor = Vec::with_capacity(40);
+let mut stat_cache = load_stat_cache(repo);
+let (root_hash, logical_size) = build_tree_node(&mut ctx, root_dir, root_dir, &mut stat_cache)?;
+save_stat_cache(repo, &stat_cache)?;let mut root_descriptor = Vec::with_capacity(40);
 root_descriptor.extend_from_slice(DAG_MAGIC);
 root_descriptor.extend_from_slice(&root_hash);
 let desc_hash = store_blob(&mut ctx, &root_descriptor)?;
@@ -293,7 +370,7 @@ let (new_b, dedup_b, patch_cnt, patch_b) = (ctx.new_b, ctx.dedup_b, ctx.patch_cn
 drop(ctx);
 pack_writer.flush()?;
 drop(pack_writer);
-drop(existing_mmap);
+
 crate::save_index(repo, &index)?;
 let desc_idx = dict_map[&desc_hash];
 let smask = Smask {
@@ -328,80 +405,86 @@ dedup_b
 );
 Ok(epoch_id)
 }
+fn read_cas_decoded(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, hash: &[u8; 32], missing_msg: &str) -> io::Result<Vec<u8>> {
+    let entry = index.get(hash).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, missing_msg))?;
+    let slice = crate::slice_entry(mmap, *entry)?;
+    crate::decode_cas_bytes(slice, (entry.len & crate::COMPRESSED_FLAG) != 0)
+}
+
 pub fn parse_tree_node(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, hash: &[u8; 32]) -> io::Result<Vec<DagEntry>> {
-let entry = index.get(hash).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DAG TreeNode missing in CAS"))?;
-let raw = crate::slice_entry(mmap, *entry)?;
-if Sha256::digest(raw).as_slice() != hash {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted DAG TreeNode in CAS"));
+    let raw_vec = read_cas_decoded(mmap, index, hash, "DAG TreeNode missing in CAS")?;
+    let raw = raw_vec.as_slice();
+    if Sha256::digest(raw).as_slice() != hash {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted DAG TreeNode in CAS"));
+    }
+    let mut pos = 0;
+    if read_exact_s(raw, &mut pos, 1)?[0] != NODE_TREE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected TreeNode opcode"));
+    }
+    let count = read_u32_s(raw, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(65536));
+    for _ in 0..count {
+        let kind = read_exact_s(raw, &mut pos, 1)?[0];
+        let nlen = read_u16_s(raw, &mut pos)? as usize;
+        let name = String::from_utf8(read_exact_s(raw, &mut pos, nlen)?.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 in TreeNode"))?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(read_exact_s(raw, &mut pos, 32)?);
+        let size = read_u64_s(raw, &mut pos)?;
+        out.push(DagEntry { is_dir: kind == 2, name, hash: h, size });
+    }
+    Ok(out)
 }
-let mut pos = 0;
-if read_exact_s(raw, &mut pos, 1)?[0] != NODE_TREE {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected TreeNode opcode"));
-}
-let count = read_u32_s(raw, &mut pos)? as usize;
-let mut out = Vec::with_capacity(count.min(65536));
-for _ in 0..count {
-let kind = read_exact_s(raw, &mut pos, 1)?[0];
-let nlen = read_u16_s(raw, &mut pos)? as usize;
-let name = String::from_utf8(read_exact_s(raw, &mut pos, nlen)?.to_vec())
-.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 in TreeNode"))?;
-let mut h = [0u8; 32];
-h.copy_from_slice(read_exact_s(raw, &mut pos, 32)?);
-let size = read_u64_s(raw, &mut pos)?;
-out.push(DagEntry { is_dir: kind == 2, name, hash: h, size });
-}
-Ok(out)
-}
+
 pub fn parse_file_node(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, hash: &[u8; 32]) -> io::Result<(u64, Vec<DagChunkRef>)> {
-let entry = index.get(hash).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DAG FileNode missing in CAS"))?;
-let raw = crate::slice_entry(mmap, *entry)?;
-if Sha256::digest(raw).as_slice() != hash {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted DAG FileNode in CAS"));
+    let raw_vec = read_cas_decoded(mmap, index, hash, "DAG FileNode missing in CAS")?;
+    let raw = raw_vec.as_slice();
+    if Sha256::digest(raw).as_slice() != hash {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted DAG FileNode in CAS"));
+    }
+    let mut pos = 0;
+    if read_exact_s(raw, &mut pos, 1)?[0] != NODE_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected FileNode opcode"));
+    }
+    let total_size = read_u64_s(raw, &mut pos)?;
+    let count = read_u32_s(raw, &mut pos)? as usize;
+    let mut chunks = Vec::with_capacity(count.min(65536));
+    for _ in 0..count {
+        let kind = read_exact_s(raw, &mut pos, 1)?[0];
+        let mut h = [0u8; 32];
+        h.copy_from_slice(read_exact_s(raw, &mut pos, 32)?);
+        let clen = read_u32_s(raw, &mut pos)?;
+        match kind {
+            0x00 => chunks.push(DagChunkRef::Full { hash: h, len: clen }),
+            0x01 => {
+                let dlen = read_u32_s(raw, &mut pos)? as usize;
+                let delta = read_exact_s(raw, &mut pos, dlen)?.to_vec();
+                chunks.push(DagChunkRef::Patch { base_hash: h, orig_len: clen, delta });
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown FileNode chunk opcode")),
+        }
+    }
+    Ok((total_size, chunks))
 }
-let mut pos = 0;
-if read_exact_s(raw, &mut pos, 1)?[0] != NODE_FILE {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected FileNode opcode"));
-}
-let total_size = read_u64_s(raw, &mut pos)?;
-let count = read_u32_s(raw, &mut pos)? as usize;
-let mut chunks = Vec::with_capacity(count.min(65536));
-for _ in 0..count {
-let kind = read_exact_s(raw, &mut pos, 1)?[0];
-let mut h = [0u8; 32];
-h.copy_from_slice(read_exact_s(raw, &mut pos, 32)?);
-let clen = read_u32_s(raw, &mut pos)?;
-match kind {
-0x00 => chunks.push(DagChunkRef::Full { hash: h, len: clen }),
-0x01 => {
-let dlen = read_u32_s(raw, &mut pos)? as usize;
-let delta = read_exact_s(raw, &mut pos, dlen)?.to_vec();
-chunks.push(DagChunkRef::Patch { base_hash: h, orig_len: clen, delta });
-}
-_ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown FileNode chunk opcode")),
-}
-}
-Ok((total_size, chunks))
-}
+
 fn materialize_dag_chunk(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, cref: &DagChunkRef, patch_buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
-match cref {
-DagChunkRef::Full { hash, .. } => {
-let centry = index.get(hash).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Data chunk missing"))?;
-let slice = crate::slice_entry(mmap, *centry)?;
-if Sha256::digest(slice).as_slice() != hash {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Data chunk SHA-256 mismatch"));
-}
-Ok(slice.to_vec())
-}
-DagChunkRef::Patch { base_hash, delta, .. } => {
-let centry = index.get(base_hash).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Base chunk for PATCH missing"))?;
-let base_slice = crate::slice_entry(mmap, *centry)?;
-if Sha256::digest(base_slice).as_slice() != base_hash {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Base chunk SHA-256 mismatch"));
-}
-apply_delta(base_slice, delta, patch_buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-Ok(patch_buf.clone())
-}
-}
+    match cref {
+        DagChunkRef::Full { hash, .. } => {
+            let data = read_cas_decoded(mmap, index, hash, "Data chunk missing")?;
+            if Sha256::digest(&data).as_slice() != hash {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Data chunk SHA-256 mismatch"));
+            }
+            Ok(data)
+        }
+        DagChunkRef::Patch { base_hash, delta, .. } => {
+            let base_data = read_cas_decoded(mmap, index, base_hash, "Base chunk for PATCH missing")?;
+            if Sha256::digest(&base_data).as_slice() != base_hash {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Base chunk SHA-256 mismatch"));
+            }
+            apply_delta(&base_data, delta, patch_buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(patch_buf.clone())
+        }
+    }
 }
 pub fn checkout_dag(repo: &Path, root_hash: &[u8; 32], target_dir: &Path) -> io::Result<()> {
 let index = crate::load_index(repo)?;
@@ -562,6 +645,8 @@ stats.modified.push(full);
 }
 Ok(())
 }
+
+
 
 
 

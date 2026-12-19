@@ -249,8 +249,8 @@ fn write_streaming_conflict<W: Write>(
     their_label: &str,
 ) -> io::Result<()> {
     let hdr1 = b"<<<<<<< HEAD\n";
-    let sep = b"\n=======\n";
-    let ftr = format!("\n>>>>>>> {}\n", their_label);
+    let sep = b"=======\n";
+    let ftr = format!(">>>>>>> {}\n", their_label);
     let total_len = hdr1.len() as u64 + len1 + sep.len() as u64 + len2 + ftr.len() as u64;
 
     let p_bytes = path.as_bytes();
@@ -463,4 +463,5 @@ io::copy(ours_r, out)?;
 out.flush()?;
 Ok(1)
 }
+
 

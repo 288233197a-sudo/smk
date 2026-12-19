@@ -213,3 +213,4 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
     );
     Ok(())
 }
+

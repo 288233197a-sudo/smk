@@ -1,6 +1,6 @@
 [package]
 name = "smk-vcs"
-version = "26.4.9-a"
+version = "26.4.10"
 edition = "2021"
 description = "Zero-copy streaming content-addressable version control without working trees"
 license = "MIT OR Apache-2.0"
@@ -10,6 +10,7 @@ keywords = ["vcs", "deduplication", "cas", "streaming", "cli"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [dependencies]
+flate2 = "1.0"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage"] }
 sha2 = "0.10"
 blake3 = { version = "1.5", default-features = false, features = ["std"] }
@@ -23,6 +24,8 @@ memmap2 = "0.9"
 [[bin]]
 name = "smk"
 path = "src/main.rs"
+
+
 
 
 
