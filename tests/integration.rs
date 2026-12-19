@@ -592,3 +592,48 @@ fn test_crisscross_recursive_merge_and_crash_before_commit_parents_rollback() {
 
 
 
+
+#[test]
+fn test_virtual_base_conflict_policy_and_streaming_merge() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("vbase_conflict");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // v1: общий корень
+    fs::write(dir.join("cfg.txt"), b"v1_default\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v2 на side_b: меняет cfg.txt на v2_side_b
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "side_b", "-s"]).status().unwrap().success());
+    fs::write(dir.join("cfg.txt"), b"v2_side_b\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v3 на main: независимо меняет cfg.txt на v3_main (конфликтует с v2!)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    fs::write(dir.join("cfg.txt"), b"v3_main\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v4 на main: вливаем side_b (v2) с разрешением --strategy ours (cfg.txt = v3_main)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "side_b", "--strategy", "ours"]).status().unwrap().success());
+
+    // v5 на side_b: вливаем v3 с разрешением --strategy ours (cfg.txt = v2_side_b)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "side_b", "-s"]).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "3", "--strategy", "ours"]).status().unwrap().success());
+
+    // Теперь при слиянии main (v4) и side_b (v5) виртуальная база строится из конфликтующих v2 и v3
+    // с политикой Some("ours") -> виртуальная база получает v2_side_b, поэтому v5 (v2_side_b == base)
+    // не считается изменением, а v4 (v3_main != base) чисто побеждает без ложного повторного конфликта!
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    let out_m = Command::new(bin).arg("--repo").arg(&repo).args(["merge", "side_b"]).output().unwrap();
+    assert!(out_m.status.success());
+
+    let out_dir = ws.join("vbase_out");
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["checkout", "HEAD"]).arg(&out_dir).status().unwrap().success());
+    assert_eq!(fs::read_to_string(out_dir.join("cfg.txt")).unwrap(), "v3_main\n");
+
+    let _ = fs::remove_dir_all(&ws);
+}

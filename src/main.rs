@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.8",
+    version = "26.4.9",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -534,64 +534,101 @@ fn find_merge_bases(repo: &Path, v1: u32, v2: u32) -> Vec<u32> {
     bases
 }
 
-fn materialize_tree_stream(repo: &Path, ver: u32, tmp_ws: &Path, tag: &str) -> io::Result<Vec<u8>> {
+fn spawn_epoch_tree_reader(
+    repo: &Path,
+    ver: u32,
+    tmp_ws: &Path,
+    tag: &str,
+) -> io::Result<(std::io::PipeReader, std::thread::JoinHandle<io::Result<()>>)> {
     let mut desc = Vec::new();
     stream_to_writer(repo, ver, &mut desc)?;
+    let (pipe_r, mut pipe_w) = io::pipe()?;
+
     if desc.len() == 40 && &desc[..8] == dag::DAG_MAGIC {
         let mut rh = [0u8; 32];
         rh.copy_from_slice(&desc[8..40]);
+        let repo_c = repo.to_path_buf();
         let dir = tmp_ws.join(tag);
-        dag::checkout_dag(repo, &rh, &dir)?;
-        let mut s = Vec::new();
-        tree::stream_dir(&dir, &mut s)?;
-        Ok(s)
+        let h = std::thread::spawn(move || -> io::Result<()> {
+            dag::checkout_dag(&repo_c, &rh, &dir)?;
+            let mut bw = BufWriter::with_capacity(64 * 1024, &mut pipe_w);
+            tree::stream_dir(&dir, &mut bw)?;
+            bw.flush()
+        });
+        Ok((pipe_r, h))
     } else {
-        Ok(desc)
+        let repo_c = repo.to_path_buf();
+        let h = std::thread::spawn(move || -> io::Result<()> {
+            let mut bw = BufWriter::with_capacity(64 * 1024, &mut pipe_w);
+            stream_to_writer(&repo_c, ver, &mut bw)?;
+            bw.flush()
+        });
+        Ok((pipe_r, h))
     }
 }
 
-fn build_recursive_base(repo: &Path, bases: &[u32], tmp_ws: &Path, depth: usize) -> io::Result<Option<Vec<u8>>> {
+fn spawn_recursive_base_reader(
+    repo: &Path,
+    bases: &[u32],
+    tmp_ws: &Path,
+    depth: usize,
+) -> io::Result<Option<(std::io::PipeReader, Vec<std::thread::JoinHandle<io::Result<()>>>)>> {
     if bases.is_empty() {
         return Ok(None);
     }
-    let mut acc = materialize_tree_stream(repo, bases[0], tmp_ws, &format!("b_{}_{}", depth, bases[0]))?;
+    let mut workers = Vec::new();
+    let (mut acc_r, h0) = spawn_epoch_tree_reader(repo, bases[0], tmp_ws, &format!("b_{}_{}", depth, bases[0]))?;
+    workers.push(h0);
     let mut cur_ep = bases[0];
+
     for &b_ver in bases.iter().skip(1) {
-        let next_s = materialize_tree_stream(repo, b_ver, tmp_ws, &format!("b_{}_{}", depth, b_ver))?;
+        let (mut next_r, hn) = spawn_epoch_tree_reader(repo, b_ver, tmp_ws, &format!("b_{}_{}", depth, b_ver))?;
+        workers.push(hn);
+
         let sub_bases = if depth < 8 {
             find_merge_bases(repo, cur_ep, b_ver)
         } else {
             Vec::new()
         };
-        let sub_stream = build_recursive_base(repo, &sub_bases, tmp_ws, depth + 1)?;
-        let mut merged_acc = Vec::new();
-        match sub_stream {
-            Some(ref sb) => {
-                let mut b_slice = sb.as_slice();
-                merge::merge_streams_3way(
-                    Some(&mut b_slice),
-                    &mut acc.as_slice(),
-                    &mut next_s.as_slice(),
-                    "virtual_base",
-                    Some("ours"),
-                    &mut merged_acc,
-                )?;
+        let sub_opt = spawn_recursive_base_reader(repo, &sub_bases, tmp_ws, depth + 1)?;
+        let (out_r, mut out_w) = io::pipe()?;
+
+        let hm = std::thread::spawn(move || -> io::Result<()> {
+            let mut bw = BufWriter::with_capacity(64 * 1024, &mut out_w);
+            match sub_opt {
+                Some((mut sub_r, sub_workers)) => {
+                    merge::merge_streams_3way(
+                        Some(&mut sub_r),
+                        &mut acc_r,
+                        &mut next_r,
+                        "virtual_base",
+                        Some("ours"),
+                        &mut bw,
+                    )?;
+                    bw.flush()?;
+                    for sw in sub_workers {
+                        sw.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Sub-base worker panicked"))??;
+                    }
+                }
+                None => {
+                    merge::merge_streams_3way::<std::io::PipeReader, _, _, _>(
+                        None,
+                        &mut acc_r,
+                        &mut next_r,
+                        "virtual_base",
+                        Some("ours"),
+                        &mut bw,
+                    )?;
+                    bw.flush()?;
+                }
             }
-            None => {
-                merge::merge_streams_3way::<&[u8], _, _, _>(
-                    None,
-                    &mut acc.as_slice(),
-                    &mut next_s.as_slice(),
-                    "virtual_base",
-                    Some("ours"),
-                    &mut merged_acc,
-                )?;
-            }
-        }
-        acc = merged_acc;
+            Ok(())
+        });
+        workers.push(hm);
+        acc_r = out_r;
         cur_ep = b_ver;
     }
-    Ok(Some(acc))
+    Ok(Some((acc_r, workers)))
 }
 
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
@@ -603,6 +640,7 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
     let (mut d1, mut d2) = (Vec::new(), Vec::new());
     stream_to_writer(repo, ours_ver, &mut d1)?;
     stream_to_writer(repo, theirs_ver, &mut d2)?;
+    let is_dag = d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC;
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -610,90 +648,74 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
         .as_nanos();
     let tmp_ws = std::env::temp_dir().join(format!("smk_merge_ws_{}_{}", std::process::id(), ts));
 
-    if d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC {
-        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
-        r1.copy_from_slice(&d1[8..40]);
-        r2.copy_from_slice(&d2[8..40]);
-        let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
-
-        let res = (|| -> io::Result<usize> {
-            dag::checkout_dag(repo, &r1, &p_ours)?;
-            dag::checkout_dag(repo, &r2, &p_theirs)?;
-            let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
-            tree::stream_dir(&p_ours, &mut s_ours)?;
-            tree::stream_dir(&p_theirs, &mut s_theirs)?;
-
-            let base_stream = build_recursive_base(repo, &bases, &tmp_ws, 0)?;
-
-            let conflicts = match base_stream {
-                Some(ref sb) => {
-                    let mut b_slice = sb.as_slice();
-                    merge::merge_streams_3way(
-                        Some(&mut b_slice),
-                        &mut s_ours.as_slice(),
-                        &mut s_theirs.as_slice(),
-                        source,
-                        strategy,
-                        &mut s_merged,
-                    )?
-                }
-                None => merge::merge_streams_3way::<&[u8], _, _, _>(
-                    None,
-                    &mut s_ours.as_slice(),
-                    &mut s_theirs.as_slice(),
-                    source,
-                    strategy,
-                    &mut s_merged,
-                )?,
-            };
-
-            let merged_dir = tmp_ws.join("merged");
-            let mut cur = s_merged.as_slice();
-            let mut mg = [0u8; 8];
-            cur.read_exact(&mut mg)?;
-            tree::unpack_tree(&mut cur, &merged_dir)?;
-            dag::ingest_dir_dag_with_parent(repo, &merged_dir, Some(ours_ver), Some(theirs_ver), &msg)?;
-            Ok(conflicts)
-        })();
-        let _ = fs::remove_dir_all(&tmp_ws);
-        let conflicts = res?;
-        if conflicts > 0 {
-            eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
-        }
-        return Ok(());
-    }
-
     let res = (|| -> io::Result<usize> {
-        let base_stream = build_recursive_base(repo, &bases, &tmp_ws, 0)?;
-        let mut s_merged = Vec::new();
-        let conflicts = match base_stream {
-            Some(ref sb) => {
-                let mut b_slice = sb.as_slice();
-                merge::merge_streams_3way(
-                    Some(&mut b_slice),
-                    &mut d1.as_slice(),
-                    &mut d2.as_slice(),
-                    source,
-                    strategy,
-                    &mut s_merged,
-                )?
-            }
-            None => merge::merge_streams_3way::<&[u8], _, _, _>(
-                None,
-                &mut d1.as_slice(),
-                &mut d2.as_slice(),
-                source,
-                strategy,
-                &mut s_merged,
-            )?,
-        };
-        ingest_stream_with_parent(repo, s_merged.as_slice(), Some(ours_ver), Some(theirs_ver), &msg)?;
-        Ok(conflicts)
+        let mut workers = Vec::new();
+        let (mut r_ours, h1) = spawn_epoch_tree_reader(repo, ours_ver, &tmp_ws, "ours")?;
+        let (mut r_theirs, h2) = spawn_epoch_tree_reader(repo, theirs_ver, &tmp_ws, "theirs")?;
+        workers.push(h1);
+        workers.push(h2);
+
+        let base_pipe = spawn_recursive_base_reader(repo, &bases, &tmp_ws, 0)?;
+        let (mut out_r, mut out_w) = io::pipe()?;
+        let src_label = source.to_string();
+        let strat_owned = strategy.map(|s| s.to_string());
+
+        let t_merge = std::thread::spawn(move || -> io::Result<usize> {
+            let mut bw = BufWriter::with_capacity(64 * 1024, &mut out_w);
+            let c = match base_pipe {
+                Some((mut r_base, base_workers)) => {
+                    let c = merge::merge_streams_3way(
+                        Some(&mut r_base),
+                        &mut r_ours,
+                        &mut r_theirs,
+                        &src_label,
+                        strat_owned.as_deref(),
+                        &mut bw,
+                    )?;
+                    bw.flush()?;
+                    for bw_h in base_workers {
+                        bw_h.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Base worker panicked"))??;
+                    }
+                    c
+                }
+                None => {
+                    let c = merge::merge_streams_3way::<std::io::PipeReader, _, _, _>(
+                        None,
+                        &mut r_ours,
+                        &mut r_theirs,
+                        &src_label,
+                        strat_owned.as_deref(),
+                        &mut bw,
+                    )?;
+                    bw.flush()?;
+                    c
+                }
+            };
+            Ok(c)
+        });
+
+        if is_dag {
+            let merged_dir = tmp_ws.join("merged");
+            let mut mg = [0u8; 8];
+            out_r.read_exact(&mut mg)?;
+            tree::unpack_tree(&mut out_r, &merged_dir)?;
+            dag::ingest_dir_dag_with_parent(repo, &merged_dir, Some(ours_ver), Some(theirs_ver), &msg)?;
+        } else {
+            ingest_stream_with_parent(repo, out_r, Some(ours_ver), Some(theirs_ver), &msg)?;
+        }
+
+        for w in workers {
+            w.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge reader panicked"))??;
+        }
+        t_merge
+            .join()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))?
     })();
+
     let _ = fs::remove_dir_all(&tmp_ws);
     let conflicts = res?;
     if conflicts > 0 {
-        eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
+        eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
     }
     Ok(())
 }
@@ -930,6 +952,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
