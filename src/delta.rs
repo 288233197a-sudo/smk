@@ -1,19 +1,23 @@
 // Контентно-зависимая 64-битная сигнатура (устойчива к вставкам и сдвигам байтов)
 pub fn similarity_sketch(data: &[u8]) -> u64 {
-    if data.len() < 16 {
+    let mut mins = [u8::MAX; 8];
+    if data.len() < 8 {
         return 0;
     }
-    let mut sketch: u64 = 0;
-    for win in data.windows(8) {
-        let word = u64::from_le_bytes(win.try_into().unwrap());
-        // Берём только якоря, зависящие от самих данных (~1 окно на 256 байт)
-        if (word & 0xFF) == 0xAA {
-            sketch ^= word.rotate_left((word >> 58) as u32);
+    // Скользящее 8-байтовое окно (шаг 1 байт) -> 8 независимых MinHash-корзин по 8 бит
+    for w in data.windows(8) {
+        let mut h = u64::from_le_bytes(w.try_into().unwrap());
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        let band = (h & 7) as usize;
+        let val = (h >> 56) as u8;
+        if val < mins[band] {
+            mins[band] = val;
         }
     }
-    sketch
+    u64::from_le_bytes(mins)
 }
-
 pub fn similarity_score(a: u64, b: u64) -> u32 {
     64 - (a ^ b).count_ones()
 }
@@ -90,3 +94,4 @@ pub fn should_use_patch(base_len: usize, target_len: usize, delta: &[u8]) -> boo
     let max_ratio_pct = if ops > 64 { 35 } else if base_len > 128 * 1024 { 45 } else { 55 };
     delta.len() * 100 <= target_len * max_ratio_pct
 }
+
