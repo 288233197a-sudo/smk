@@ -19,7 +19,7 @@ Built in Rust for AI models, large datasets, and Unix pipe-first workflows where
 stdin / file / dir ──► FastCDC (Gear Hash) ──► SHA-256 Deduplication ──► cas.pack (append-only)
                                                        │
                                                        ▼
-O(1) RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLAKE3-sealed)
+O(1) payload RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLAKE3-sealed)
 ```
 
 ## Benchmark Example (5.24 MB Binary + 5-Byte Prefix Insertion)
@@ -28,7 +28,7 @@ O(1) RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLAKE3-seal
 | :--- | :--- | :--- |
 | **New CAS storage written** | ~5.24 MB (full blob copy) | **0 bytes** (`13 B` inline `PATCH`) |
 | **Metadata / Manifest size** | Pack index overhead | **3.19 KB** (`.smask`) |
-| **Checkout / Stream RAM** | Scales with blob size | **O(1) constant memory** |
+| **Checkout / Stream RAM** | Scales with blob size | **O(1) payload memory (44 B/chunk metadata index)** |
 
 ## Quick Start
 
@@ -66,3 +66,4 @@ smk push user@server:/srv/project.smk HEAD
 ## License
 
 MIT OR Apache-2.0
+

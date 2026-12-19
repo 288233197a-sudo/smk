@@ -90,7 +90,8 @@ impl Smask {
         if raw.len() < 8 + 4 + 4 + 32 + 12 + 32 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated .smask file"));
         }
-        if &raw[0..8] != MAGIC {
+        let is_legacy = &raw[0..8] == b"SMASK\x01\x00\x00";
+        if &raw[0..8] != MAGIC && !is_legacy {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid .smask magic header"));
         }
         let payload_end = raw.len() - 32;
@@ -122,14 +123,27 @@ impl Smask {
             let mut op = [0u8; 1];
             cur.read_exact(&mut op)?;
             match op[0] {
-                0x01 => {
+                0x01 | 0x00 => {
                     let idx = read_u32(&mut cur)?;
                     if (idx as usize) >= dict.len() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "KEEP index out of bounds"));
                     }
                     instructions.push(Inst::Keep(idx));
                 }
-                0x02 => {
+                0x02 if !is_legacy => {
+                    let base_idx = read_u32(&mut cur)?;
+                    if (base_idx as usize) >= dict.len() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH base_idx out of bounds"));
+                    }
+                    let d_len = read_u32(&mut cur)? as usize;
+                    if d_len > cur.len() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH delta length exceeds payload"));
+                    }
+                    let mut delta = vec![0u8; d_len];
+                    cur.read_exact(&mut delta)?;
+                    instructions.push(Inst::Patch { base_idx, delta });
+                }
+                0x01 if is_legacy => {
                     let base_idx = read_u32(&mut cur)?;
                     if (base_idx as usize) >= dict.len() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH base_idx out of bounds"));
@@ -168,3 +182,4 @@ impl Smask {
         })
     }
 }
+
