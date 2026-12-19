@@ -448,42 +448,57 @@ return Err(io::Error::new(io::ErrorKind::InvalidData, "Target stream SHA-256 mis
 Ok(())
 }
 pub fn cmd_checkout(repo: &Path, rev: &str, version: u32, output: &Path) -> io::Result<()> {
-let (mut pipe_r, mut pipe_w) = io::pipe()?;
-let repo_clone = repo.to_path_buf();
-let producer = std::thread::spawn(move || -> io::Result<()> {
-let mut bw = BufWriter::new(&mut pipe_w);
-stream_to_writer(&repo_clone, version, &mut bw)
-});
-let mut magic = [0u8; 8];
-pipe_r.read_exact(&mut magic)?;
-if &magic == dag::DAG_MAGIC { let mut rh = [0u8; 32]; pipe_r.read_exact(&mut rh)?; dag::checkout_dag(repo, &rh, output)?; eprintln!("[smk] checked out {} (v{}) from Merkle DAG -> {}", rev, version, output.display()); } else if &magic == tree::TREE_MAGIC {
-tree::unpack_tree(&mut pipe_r, output)?;
-eprintln!("[smk] checked out {} (v{}) as directory -> {}", rev, version, output.display());
-} else {
-let mut out_file = BufWriter::new(File::create(output)?);
-out_file.write_all(&magic)?;
-io::copy(&mut pipe_r, &mut out_file)?;
-out_file.flush()?;
-eprintln!("[smk] checked out {} (v{}) as file -> {}", rev, version, output.display());
+    let (mut pipe_r, mut pipe_w) = io::pipe()?;
+    let repo_clone = repo.to_path_buf();
+    let producer = std::thread::spawn(move || -> io::Result<()> {
+        let mut bw = BufWriter::new(&mut pipe_w);
+        stream_to_writer(&repo_clone, version, &mut bw)
+    });
+
+    let mut magic = [0u8; 8];
+    pipe_r.read_exact(&mut magic)?;
+
+    if &magic == dag::DAG_MAGIC {
+        let mut rh = [0u8; 32];
+        pipe_r.read_exact(&mut rh)?;
+        dag::checkout_dag(repo, &rh, output)?;
+        eprintln!("[smk] checked out {} (v{}) from Merkle DAG -> {}", rev, version, output.display());
+    } else if &magic == tree::TREE_MAGIC {
+        tree::unpack_tree(&mut pipe_r, output)?;
+        eprintln!("[smk] checked out {} (v{}) as directory -> {}", rev, version, output.display());
+    } else {
+        let mut out_file = BufWriter::new(File::create(output)?);
+        out_file.write_all(&magic)?;
+        io::copy(&mut pipe_r, &mut out_file)?;
+        out_file.flush()?;
+        eprintln!("[smk] checked out {} (v{}) as file -> {}", rev, version, output.display());
+    }
+    producer
+        .join()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Decoder thread panicked"))??;
+    Ok(())
 }
-producer
-.join()
-.map_err(|_| io::Error::new(io::ErrorKind::Other, "Decoder thread panicked"))??;
-Ok(())
-    if false {
+
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
     let ours_ver = r.resolve("HEAD")?;
     let theirs_ver = r.resolve(source)?;
-    }
+    let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
 
     let (mut d1, mut d2) = (Vec::new(), Vec::new());
-    if stream_to_writer(repo, ours_ver, &mut d1).is_ok() && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
-        && d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC
+    if stream_to_writer(repo, ours_ver, &mut d1).is_ok()
+        && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
+        && d1.len() == 40
+        && d2.len() == 40
+        && &d1[..8] == dag::DAG_MAGIC
+        && &d2[..8] == dag::DAG_MAGIC
     {
         let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
         r1.copy_from_slice(&d1[8..40]);
         r2.copy_from_slice(&d2[8..40]);
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
         let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
         let res = (|| -> io::Result<usize> {
@@ -492,7 +507,13 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
             let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
             tree::stream_dir(&p_ours, &mut s_ours)?;
             tree::stream_dir(&p_theirs, &mut s_theirs)?;
-            let conflicts = merge::merge_streams_streaming(&mut s_ours.as_slice(), &mut s_theirs.as_slice(), source, strategy, &mut s_merged)?;
+            let conflicts = merge::merge_streams_streaming(
+                &mut s_ours.as_slice(),
+                &mut s_theirs.as_slice(),
+                source,
+                strategy,
+                &mut s_merged,
+            )?;
             let merged_dir = tmp_ws.join("merged");
             let mut cur = s_merged.as_slice();
             let mut mg = [0u8; 8];
@@ -508,74 +529,36 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
         }
         return Ok(());
     }
-    if false {
-    let ours_ver = r.resolve("HEAD")?;
-    let theirs_ver = r.resolve(source)?;
-    }
 
-    let (mut d1, mut d2) = (Vec::new(), Vec::new());
-    if stream_to_writer(repo, ours_ver, &mut d1).is_ok() && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
-        && d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC
-    {
-        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
-        r1.copy_from_slice(&d1[8..40]);
-        r2.copy_from_slice(&d2[8..40]);
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
-        let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
-        let res = (|| -> io::Result<usize> {
-            dag::checkout_dag(repo, &r1, &p_ours)?;
-            dag::checkout_dag(repo, &r2, &p_theirs)?;
-            let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
-            tree::stream_dir(&p_ours, &mut s_ours)?;
-            tree::stream_dir(&p_theirs, &mut s_theirs)?;
-            let conflicts = merge::merge_streams_streaming(&mut s_ours.as_slice(), &mut s_theirs.as_slice(), source, strategy, &mut s_merged)?;
-            let merged_dir = tmp_ws.join("merged");
-            let mut cur = s_merged.as_slice();
-            let mut mg = [0u8; 8];
-            cur.read_exact(&mut mg)?;
-            tree::unpack_tree(&mut cur, &merged_dir)?;
-            dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?;
-            Ok(conflicts)
-        })();
-        let _ = fs::remove_dir_all(&tmp_ws);
-        let conflicts = res?;
-        if conflicts > 0 {
-            eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
-        }
-        return Ok(());
+    let (mut r1, mut w1) = io::pipe()?;
+    let (mut r2, mut w2) = io::pipe()?;
+    let (r_out, mut w_out) = io::pipe()?;
+    let (repo1, repo2) = (repo.to_path_buf(), repo.to_path_buf());
+    let src_label = source.to_string();
+    let strat_owned = strategy.map(|s| s.to_string());
+
+    let t1 = std::thread::spawn(move || -> io::Result<()> {
+        stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
+    });
+    let t2 = std::thread::spawn(move || -> io::Result<()> {
+        stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
+    });
+    let t_merge = std::thread::spawn(move || -> io::Result<usize> {
+        let mut bw = BufWriter::new(&mut w_out);
+        merge::merge_streams_streaming(&mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
+    });
+
+    ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
+    t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
+    t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
+    let conflicts = t_merge
+        .join()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
+
+    if conflicts > 0 {
+        eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
     }
-    if false {
-let ours_ver = r.resolve("HEAD")?;
-let theirs_ver = r.resolve(source)?;
-let (mut r1, mut w1) = io::pipe()?;
-let (mut r2, mut w2) = io::pipe()?;
-let (r_out, mut w_out) = io::pipe()?;
-let repo1 = repo.to_path_buf();
-let repo2 = repo.to_path_buf();
-let src_label = source.to_string();
-let strat_owned = strategy.map(|s| s.to_string());
-let t1 = std::thread::spawn(move || -> io::Result<()> {
-stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
-});
-let t2 = std::thread::spawn(move || -> io::Result<()> {
-stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
-});
-let t_merge = std::thread::spawn(move || -> io::Result<usize> {
-let mut bw = BufWriter::new(&mut w_out);
-merge::merge_streams_streaming(&mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
-});
-let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
-ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
-t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
-t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
-let conflicts = t_merge
-.join()
-.map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
-if conflicts > 0 {
-eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
-}
-Ok(())
+    Ok(())
 }
 pub fn cmd_init(repo: &Path) -> io::Result<()> {
 fs::create_dir_all(repo.join("masks"))?;
@@ -810,6 +793,8 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
 
 
 
