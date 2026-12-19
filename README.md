@@ -67,11 +67,11 @@ smk push user@server:/srv/project.smk HEAD
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.2)
+## Highlights (v26.4.7)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
-* **Crash-Safe WAL & RepoLock:** Atomic MoveFileExW writes, fsync journal, and PID-aware lock cleanup.
-* **Parallel Sync & Federation:** Multi-worker SSH transfers (smk pull --jobs) and multi-repo pools (smk federate).
-* **Virtual FS & Analytics:** WebDAV range mount (smk mount), byte-range reads (smk read), stats, and web UI.
-
+* **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
+* **Crash-Safe WAL v4 & RepoLock:** Atomic `MoveFileExW` writes, directory `fsync`, full metadata rollback (`cas.idx`, `refs.tsv`, `parents.tsv`, `federation_state.tsv`), and PID-aware lock cleanup.
+* **Parallel Sync & Federation:** Multi-worker SSH transfers (`smk pull --jobs`) and resilient multi-repo pools (`smk federate`).
+* **Virtual FS & Analytics:** WebDAV range mount (`smk mount`), byte-range reads (`smk read`), cached O(1) stats, and built-in web UI.
 

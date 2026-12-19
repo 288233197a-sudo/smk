@@ -183,8 +183,10 @@ pub fn append_meta_stats(
 
 
 pub fn record_merge_parent(repo: &Path, epoch_id: u32, second_parent: u32) -> io::Result<()> {
-    let mut f = OpenOptions::new().create(true).append(true).open(repo.join("parents.tsv"))?;
-    writeln!(f, "{}\t{}", epoch_id, second_parent)
+    let p_path = repo.join("parents.tsv");
+    let mut raw = fs::read_to_string(&p_path).unwrap_or_default();
+    raw.push_str(&format!("{}\t{}\n", epoch_id, second_parent));
+    crate::tx::atomic_write(&p_path, raw.as_bytes())
 }
 
 pub fn load_merge_parents(repo: &Path) -> HashMap<u32, u32> {
@@ -200,4 +202,5 @@ pub fn load_merge_parents(repo: &Path) -> HashMap<u32, u32> {
     }
     map
 }
+
 

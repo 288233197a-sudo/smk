@@ -457,3 +457,47 @@ fn test_delete_modify_conflict_and_multi_parent_lca() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_chained_merge_ancestry_via_second_parent_and_wal_parents() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("chained_lca");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // v1 (общий предок)
+    fs::write(dir.join("app.txt"), b"v1_init\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v2 на feature
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "feature", "-s"]).status().unwrap().success());
+    fs::write(dir.join("app.txt"), b"v2_feature\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v3 на main (merge feature -> создаётся v4 с родителями v3 и v2)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "feature"]).status().unwrap().success());
+
+    // v5 на feature (от v2): изменяет app.txt на v5_feature
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "feature", "-s"]).status().unwrap().success());
+    fs::write(dir.join("app.txt"), b"v5_feature\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Снова переключаемся на main (v4) и мержим feature (v5):
+    // Общий предок между v4 и v5 — это v2 (найденный через второго родителя v4!).
+    // Так как в main (v4) файл app.txt == v2_feature (равен предку v2), слияние должно пройти ЧИСТО без конфликтов!
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    let m2 = Command::new(bin).arg("--repo").arg(&repo).args(["merge", "feature"]).output().unwrap();
+    assert!(m2.status.success());
+    let m2_err = String::from_utf8_lossy(&m2.stderr);
+    assert!(!m2_err.contains("conflict"), "Expected clean 3-way merge via second parent v2, got: {}", m2_err);
+
+    let out = ws.join("out_chained");
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["checkout", "HEAD"]).arg(&out).status().unwrap().success());
+    assert_eq!(fs::read_to_string(out.join("app.txt")).unwrap(), "v5_feature\n");
+
+    let _ = fs::remove_dir_all(&ws);
+}

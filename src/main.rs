@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.6",
+    version = "26.4.7",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -479,57 +479,40 @@ pub fn cmd_checkout(repo: &Path, rev: &str, version: u32, output: &Path) -> io::
     Ok(())
 }
 
-fn collect_ancestors(repo: &Path, start: u32, merge_parents: &HashMap<u32, u32>) -> HashSet<u32> {
-    let mut seen = HashSet::new();
+fn ancestor_distances(repo: &Path, start: u32, merge_parents: &HashMap<u32, u32>) -> HashMap<u32, u32> {
+    let mut dists = HashMap::new();
     let mut q = std::collections::VecDeque::new();
     if start > 0 {
-        q.push_back(start);
+        dists.insert(start, 0);
+        q.push_back((start, 0u32));
     }
-    while let Some(v) = q.pop_front() {
-        if !seen.insert(v) {
-            continue;
-        }
+    while let Some((v, d)) = q.pop_front() {
         if let Ok(sm) = Smask::from_file(&mask_path(repo, v)) {
-            if sm.base_epoch_id > 0 {
-                q.push_back(sm.base_epoch_id);
+            if sm.base_epoch_id > 0 && !dists.contains_key(&sm.base_epoch_id) {
+                dists.insert(sm.base_epoch_id, d + 1);
+                q.push_back((sm.base_epoch_id, d + 1));
             }
         }
         if let Some(&p2) = merge_parents.get(&v) {
-            if p2 > 0 {
-                q.push_back(p2);
+            if p2 > 0 && !dists.contains_key(&p2) {
+                dists.insert(p2, d + 1);
+                q.push_back((p2, d + 1));
             }
         }
     }
-    seen
+    dists
 }
 
 fn find_common_ancestor(repo: &Path, v1: u32, v2: u32) -> Option<u32> {
     let merge_parents = refs::load_merge_parents(repo);
-    let ancestors_v1 = collect_ancestors(repo, v1, &merge_parents);
-    let mut visited = HashSet::new();
-    let mut q = std::collections::VecDeque::new();
-    if v2 > 0 {
-        q.push_back(v2);
-    }
-    while let Some(v) = q.pop_front() {
-        if !visited.insert(v) {
-            continue;
-        }
-        if ancestors_v1.contains(&v) {
-            return Some(v);
-        }
-        if let Ok(sm) = Smask::from_file(&mask_path(repo, v)) {
-            if sm.base_epoch_id > 0 {
-                q.push_back(sm.base_epoch_id);
-            }
-        }
-        if let Some(&p2) = merge_parents.get(&v) {
-            if p2 > 0 {
-                q.push_back(p2);
-            }
-        }
-    }
-    None
+    let d1 = ancestor_distances(repo, v1, &merge_parents);
+    let d2 = ancestor_distances(repo, v2, &merge_parents);
+
+    // Выбираем общего предка с минимальной суммарной дистанцией (при равенстве — более свежую эпоху)
+    d1.into_iter()
+        .filter_map(|(ep, dist1)| d2.get(&ep).map(|&dist2| (ep, dist1 + dist2)))
+        .min_by(|(ep_a, sum_a), (ep_b, sum_b)| sum_a.cmp(sum_b).then_with(|| ep_b.cmp(ep_a)))
+        .map(|(ep, _)| ep)
 }
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
 let ours_ver = r.resolve("HEAD")?;
@@ -864,6 +847,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 

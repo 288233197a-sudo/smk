@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const WAL_MAGIC: &[u8; 8] = b"SMKWAL\x03\x00";
+const WAL_MAGIC: &[u8; 8] = b"SMKWAL\x04\x00";
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -100,9 +100,10 @@ impl<'a> TxGuard<'a> {
         let idx_bytes = fs::read(repo.join("cas.idx")).unwrap_or_default();
         let refs_bytes = fs::read(repo.join("refs.tsv")).unwrap_or_default();
         let fed_bytes = fs::read(repo.join("federation_state.tsv")).unwrap_or_default();
+        let par_bytes = fs::read(repo.join("parents.tsv")).unwrap_or_default();
 
         let mut wal_buf = Vec::with_capacity(
-            8 + 8 + 8 + 4 + 4 + idx_bytes.len() + 4 + refs_bytes.len() + 4 + fed_bytes.len(),
+            8 + 8 + 8 + 4 + 4 + idx_bytes.len() + 4 + refs_bytes.len() + 4 + fed_bytes.len() + 4 + par_bytes.len(),
         );
         wal_buf.extend_from_slice(WAL_MAGIC);
         wal_buf.extend_from_slice(&pack_len.to_le_bytes());
@@ -114,6 +115,8 @@ impl<'a> TxGuard<'a> {
         wal_buf.extend_from_slice(&refs_bytes);
         wal_buf.extend_from_slice(&(fed_bytes.len() as u32).to_le_bytes());
         wal_buf.extend_from_slice(&fed_bytes);
+        wal_buf.extend_from_slice(&(par_bytes.len() as u32).to_le_bytes());
+        wal_buf.extend_from_slice(&par_bytes);
 
         let wal_tmp = repo.join("wal.log.tmp");
         let mut f = File::create(&wal_tmp)?;
@@ -121,6 +124,7 @@ impl<'a> TxGuard<'a> {
         f.sync_all()?;
         drop(f);
         atomic_replace(&wal_tmp, &repo.join("wal.log"))?;
+        sync_dir(repo)?;
 
         Ok(Self { repo, committed: false, _lock: lock })
     }
@@ -173,6 +177,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         }
     }
 }
+
 fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(tmp_path, target) {
         Ok(()) => Ok(()),
@@ -223,8 +228,22 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
     }
     let bytes = fs::read(&wal_path)?;
 
-    if bytes.len() >= 32 && (&bytes[0..8] == WAL_MAGIC || &bytes[0..8] == b"SMKWAL\x02\x00") {
-        let is_v3 = &bytes[0..8] == WAL_MAGIC;
+    if bytes.len() == 8 {
+        let safe_len = u64::from_le_bytes(bytes.try_into().unwrap());
+        let pack_path = repo.join("cas.pack");
+        if pack_path.exists() {
+            let cur_len = fs::metadata(&pack_path)?.len();
+            if cur_len > safe_len {
+                let f = OpenOptions::new().write(true).open(&pack_path)?;
+                f.set_len(safe_len)?;
+                f.sync_all()?;
+            }
+        }
+    } else if bytes.len() >= 32
+        && (&bytes[0..8] == WAL_MAGIC || &bytes[0..8] == b"SMKWAL\x03\x00" || &bytes[0..8] == b"SMKWAL\x02\x00")
+    {
+        let is_v4 = &bytes[0..8] == WAL_MAGIC;
+        let is_v3_plus = is_v4 || &bytes[0..8] == b"SMKWAL\x03\x00";
         let safe_pack_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let safe_meta_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let safe_max_ver = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
@@ -245,45 +264,41 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
                 }
 
                 let meta_path = repo.join("meta.tsv");
-                if meta_path.exists() && fs::metadata(&meta_path)?.len() > safe_meta_len {
-                    let f = OpenOptions::new().write(true).open(&meta_path)?;
-                    f.set_len(safe_meta_len)?;
-                    f.sync_all()?;
-                }
-
-                if let Ok(vers) = crate::get_versions(repo) {
-                    for v in vers {
-                        if v > safe_max_ver {
-                            let _ = fs::remove_file(crate::mask_path(repo, v));
-                        }
-                    }
-                }
-
-                atomic_write(&repo.join("cas.idx"), idx_slice)?;
-                atomic_write(&repo.join("refs.tsv"), refs_slice)?;
-
-                if is_v3 {
-                    let fed_off = refs_off + 4 + refs_len;
-                    if fed_off + 4 <= bytes.len() {
-                        let fed_len = u32::from_le_bytes(bytes[fed_off..fed_off + 4].try_into().unwrap()) as usize;
-                        if fed_off + 4 + fed_len <= bytes.len() {
-                            let fed_slice = &bytes[fed_off + 4..fed_off + 4 + fed_len];
-                            atomic_write(&repo.join("federation_state.tsv"), fed_slice)?;
-                        }
-                    }
-                }
-                eprintln!("[smk] WAL recovery: rolled back uncommitted transaction to v{}", safe_max_ver);
-            }
-        }
-    } else if bytes.len() == 8 {
-        let safe_len = u64::from_le_bytes(bytes.try_into().unwrap());
-        let pack_path = repo.join("cas.pack");
-        if pack_path.exists() {
-            let cur_len = fs::metadata(&pack_path)?.len();
-            if cur_len > safe_len {
-                let f = OpenOptions::new().write(true).open(&pack_path)?;
-                f.set_len(safe_len)?;
- f.sync_all()?;
+if meta_path.exists() && fs::metadata(&meta_path)?.len() > safe_meta_len {
+let f = OpenOptions::new().write(true).open(&meta_path)?;
+f.set_len(safe_meta_len)?;
+f.sync_all()?;
+}
+if let Ok(vers) = crate::get_versions(repo) {
+for v in vers {
+if v > safe_max_ver {
+let _ = fs::remove_file(crate::mask_path(repo, v));
+}
+}
+}
+atomic_write(&repo.join("cas.idx"), idx_slice)?;
+atomic_write(&repo.join("refs.tsv"), refs_slice)?;
+if is_v3_plus {
+let fed_off = refs_off + 4 + refs_len;
+if fed_off + 4 <= bytes.len() {
+let fed_len = u32::from_le_bytes(bytes[fed_off..fed_off + 4].try_into().unwrap()) as usize;
+if fed_off + 4 + fed_len <= bytes.len() {
+let fed_slice = &bytes[fed_off + 4..fed_off + 4 + fed_len];
+atomic_write(&repo.join("federation_state.tsv"), fed_slice)?;
+if is_v4 {
+let par_off = fed_off + 4 + fed_len;
+if par_off + 4 <= bytes.len() {
+let par_len = u32::from_le_bytes(bytes[par_off..par_off + 4].try_into().unwrap()) as usize;
+if par_off + 4 + par_len <= bytes.len() {
+let par_slice = &bytes[par_off + 4..par_off + 4 + par_len];
+atomic_write(&repo.join("parents.tsv"), par_slice)?;
+}
+}
+}
+}
+}
+}
+eprintln!("[smk] WAL recovery: rolled back uncommitted transaction to v{}", safe_max_ver);
 }
 }
 }
@@ -295,7 +310,6 @@ let _ = fs::remove_file(e.path());
 }
 }
 fs::remove_file(&wal_path)?;
+sync_dir(repo)?;
 Ok(())
 }
-
-
