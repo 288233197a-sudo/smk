@@ -132,6 +132,7 @@ impl<'a> TxGuard<'a> {
         let wal = self.repo.join("wal.log");
         if wal.exists() {
             fs::remove_file(wal)?;
+            sync_dir(self.repo);
         }
         self.committed = true;
         Ok(())
@@ -146,6 +147,26 @@ impl<'a> Drop for TxGuard<'a> {
     }
 }
 
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        if let Ok(d) = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            let _ = d.sync_all();
+        }
+    }
+}
 fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(tmp_path, target) {
         Ok(()) => Ok(()),
@@ -182,7 +203,11 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
     f.sync_all()?;
     drop(f);
 
-    atomic_replace(&tmp_path, target)
+    let res = atomic_replace(&tmp_path, target);
+    if let Some(parent) = target.parent() {
+        sync_dir(parent);
+    }
+    res
 }
 
 pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
@@ -266,3 +291,4 @@ let _ = fs::remove_file(e.path());
 fs::remove_file(&wal_path)?;
 Ok(())
 }
+

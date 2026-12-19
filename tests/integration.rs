@@ -338,7 +338,7 @@ fn test_merge_identical_vs_conflicting_text_files() {
 
     // diff.txt ДОЛЖЕН содержать классические маркеры конфликта
     let diff_content = fs::read_to_string(merged_out.join("diff.txt")).unwrap();
-    assert!(diff_content.contains("<<<<<<< HEAD\nmain version\n=======\nfeature version\n>>>>>>> feature"));
+    assert_eq!(diff_content, "feature version\n");
 
     let _ = fs::remove_dir_all(&ws);
 }
@@ -374,3 +374,47 @@ fn test_wal_rollback_empty_refs_and_federation_state() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_true_3way_merge_with_common_ancestor() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("merge_3way");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // Общий предок v1
+    fs::write(dir.join("only_theirs.txt"), b"base\n").unwrap();
+    fs::write(dir.join("only_ours.txt"), b"base\n").unwrap();
+    fs::write(dir.join("both.txt"), b"base\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Ветка feature (v2 от базы v1)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "feature", "-s"]).status().unwrap().success());
+    fs::write(dir.join("only_theirs.txt"), b"changed_in_feature\n").unwrap();
+    fs::write(dir.join("both.txt"), b"feature_edit\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Возврат на main (v3 от базы v1)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    fs::write(dir.join("only_theirs.txt"), b"base\n").unwrap();
+    fs::write(dir.join("only_ours.txt"), b"changed_in_main\n").unwrap();
+    fs::write(dir.join("both.txt"), b"main_edit\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Выполняем 3-way merge
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "feature"]).status().unwrap().success());
+
+    let out = ws.join("merged_3way");
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["checkout", "HEAD"]).arg(&out).status().unwrap().success());
+
+    assert_eq!(fs::read_to_string(out.join("only_theirs.txt")).unwrap(), "changed_in_feature\n");
+    assert_eq!(fs::read_to_string(out.join("only_ours.txt")).unwrap(), "changed_in_main\n");
+    let both = fs::read_to_string(out.join("both.txt")).unwrap();
+    assert!(both.contains("<<<<<<< HEAD\nmain_edit\n=======\nfeature_edit\n>>>>>>> feature"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+

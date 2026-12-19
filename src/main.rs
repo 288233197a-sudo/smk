@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.4",
+    version = "26.4.5",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -479,88 +479,123 @@ pub fn cmd_checkout(repo: &Path, rev: &str, version: u32, output: &Path) -> io::
     Ok(())
 }
 
-pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
-    let ours_ver = r.resolve("HEAD")?;
-    let theirs_ver = r.resolve(source)?;
-    let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
-
-    let (mut d1, mut d2) = (Vec::new(), Vec::new());
-    if stream_to_writer(repo, ours_ver, &mut d1).is_ok()
-        && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
-        && d1.len() == 40
-        && d2.len() == 40
-        && &d1[..8] == dag::DAG_MAGIC
-        && &d2[..8] == dag::DAG_MAGIC
-    {
-        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
-        r1.copy_from_slice(&d1[8..40]);
-        r2.copy_from_slice(&d2[8..40]);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
-        let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
-        let res = (|| -> io::Result<usize> {
-            dag::checkout_dag(repo, &r1, &p_ours)?;
-            dag::checkout_dag(repo, &r2, &p_theirs)?;
-            let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
-            tree::stream_dir(&p_ours, &mut s_ours)?;
-            tree::stream_dir(&p_theirs, &mut s_theirs)?;
-            let conflicts = merge::merge_streams_streaming(
-                &mut s_ours.as_slice(),
-                &mut s_theirs.as_slice(),
-                source,
-                strategy,
-                &mut s_merged,
-            )?;
-            let merged_dir = tmp_ws.join("merged");
-            let mut cur = s_merged.as_slice();
-            let mut mg = [0u8; 8];
-            cur.read_exact(&mut mg)?;
-            tree::unpack_tree(&mut cur, &merged_dir)?;
-            dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?;
-            Ok(conflicts)
-        })();
-        let _ = fs::remove_dir_all(&tmp_ws);
-        let conflicts = res?;
-        if conflicts > 0 {
-            eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
-        }
-        return Ok(());
-    }
-
-    let (mut r1, mut w1) = io::pipe()?;
-    let (mut r2, mut w2) = io::pipe()?;
-    let (r_out, mut w_out) = io::pipe()?;
-    let (repo1, repo2) = (repo.to_path_buf(), repo.to_path_buf());
-    let src_label = source.to_string();
-    let strat_owned = strategy.map(|s| s.to_string());
-
-    let t1 = std::thread::spawn(move || -> io::Result<()> {
-        stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
-    });
-    let t2 = std::thread::spawn(move || -> io::Result<()> {
-        stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
-    });
-    let t_merge = std::thread::spawn(move || -> io::Result<usize> {
-        let mut bw = BufWriter::new(&mut w_out);
-        merge::merge_streams_streaming(&mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
-    });
-
-    ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
-    t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
-    t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
-    let conflicts = t_merge
-        .join()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
-
-    if conflicts > 0 {
-        eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
-    }
-    Ok(())
+fn find_common_ancestor(repo: &Path, v1: u32, v2: u32) -> Option<u32> {
+let mut seen = HashSet::new();
+let mut cur = v1;
+while cur > 0 {
+seen.insert(cur);
+cur = Smask::from_file(&mask_path(repo, cur)).map(|m| m.base_epoch_id).unwrap_or(0);
 }
-pub fn cmd_init(repo: &Path) -> io::Result<()> {
+let mut cur2 = v2;
+while cur2 > 0 {
+if seen.contains(&cur2) {
+return Some(cur2);
+}
+cur2 = Smask::from_file(&mask_path(repo, cur2)).map(|m| m.base_epoch_id).unwrap_or(0);
+}
+None
+}
+pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
+let ours_ver = r.resolve("HEAD")?;
+let theirs_ver = r.resolve(source)?;
+let lca_ver = find_common_ancestor(repo, ours_ver, theirs_ver);
+let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
+let (mut d1, mut d2) = (Vec::new(), Vec::new());
+if stream_to_writer(repo, ours_ver, &mut d1).is_ok()
+&& stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
+&& d1.len() == 40
+&& d2.len() == 40
+&& &d1[..8] == dag::DAG_MAGIC
+&& &d2[..8] == dag::DAG_MAGIC
+{
+let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
+r1.copy_from_slice(&d1[8..40]);
+r2.copy_from_slice(&d2[8..40]);
+let ts = std::time::SystemTime::now()
+.duration_since(std::time::UNIX_EPOCH)
+.unwrap_or_default()
+.as_nanos();
+let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
+let (p_ours, p_theirs, p_base) = (tmp_ws.join("ours"), tmp_ws.join("theirs"), tmp_ws.join("base"));
+let res = (|| -> io::Result<usize> {
+dag::checkout_dag(repo, &r1, &p_ours)?;
+dag::checkout_dag(repo, &r2, &p_theirs)?;
+let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
+tree::stream_dir(&p_ours, &mut s_ours)?;
+tree::stream_dir(&p_theirs, &mut s_theirs)?;
+let mut s_base = Vec::new();
+if let Some(bv) = lca_ver {
+let mut db = Vec::new();
+if stream_to_writer(repo, bv, &mut db).is_ok() && db.len() == 40 && &db[..8] == dag::DAG_MAGIC {
+let mut rb = [0u8; 32];
+rb.copy_from_slice(&db[8..40]);
+if dag::checkout_dag(repo, &rb, &p_base).is_ok() {
+let _ = tree::stream_dir(&p_base, &mut s_base);
+}
+}
+}
+let conflicts = if !s_base.is_empty() {
+let mut b_slice = s_base.as_slice();
+merge::merge_streams_3way(
+Some(&mut b_slice),
+&mut s_ours.as_slice(),
+&mut s_theirs.as_slice(),
+source,
+strategy,
+&mut s_merged,
+)?
+} else {
+merge::merge_streams_3way::<&[u8], _, _, _>(
+None,
+&mut s_ours.as_slice(),
+&mut s_theirs.as_slice(),
+source,
+strategy,
+&mut s_merged,
+)?
+};
+let merged_dir = tmp_ws.join("merged");
+let mut cur = s_merged.as_slice();
+let mut mg = [0u8; 8];
+cur.read_exact(&mut mg)?;
+tree::unpack_tree(&mut cur, &merged_dir)?;
+dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?;
+Ok(conflicts)
+})();
+let _ = fs::remove_dir_all(&tmp_ws);
+let conflicts = res?;
+if conflicts > 0 {
+eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
+}
+return Ok(());
+}
+let (mut r1, mut w1) = io::pipe()?;
+let (mut r2, mut w2) = io::pipe()?;
+let (r_out, mut w_out) = io::pipe()?;
+let (repo1, repo2) = (repo.to_path_buf(), repo.to_path_buf());
+let src_label = source.to_string();
+let strat_owned = strategy.map(|s| s.to_string());
+let t1 = std::thread::spawn(move || -> io::Result<()> {
+stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
+});
+let t2 = std::thread::spawn(move || -> io::Result<()> {
+stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
+});
+let t_merge = std::thread::spawn(move || -> io::Result<usize> {
+let mut bw = BufWriter::new(&mut w_out);
+merge::merge_streams_3way::<&[u8], _, _, _>(None, &mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
+});
+ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
+t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
+t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
+let conflicts = t_merge
+.join()
+.map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
+if conflicts > 0 {
+eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
+}
+Ok(())
+}pub fn cmd_init(repo: &Path) -> io::Result<()> {
 fs::create_dir_all(repo.join("masks"))?;
 File::create(repo.join("cas.pack"))?;
 File::create(repo.join("cas.idx"))?;
@@ -793,6 +828,9 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
+
 
 
 

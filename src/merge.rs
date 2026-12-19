@@ -1,11 +1,12 @@
 use crate::tree::{sanitize_rel_path, TREE_MAGIC};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 fn spool_tree_to_temp<R: Read>(reader: &mut R, prefix: &str) -> io::Result<(PathBuf, BTreeMap<String, (u64, u64)>)> {
-    let tmp_path = std::env::temp_dir().join(format!("smk_merge_{}_{}.spool", prefix, std::process::id()));
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp_path = std::env::temp_dir().join(format!("smk_merge_{}_{}_{}.spool", prefix, std::process::id(), ts));
     let mut spool = BufWriter::new(File::create(&tmp_path)?);
     let mut index = BTreeMap::new();
     let mut offset = 0u64;
@@ -76,7 +77,8 @@ fn write_raw_tree_entry<W: Write>(out: &mut W, path: &str, data: &[u8]) -> io::R
     out.write_all(data)
 }
 
-pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
+pub fn merge_streams_3way<Rb: Read, R1: Read, R2: Read, W: Write>(
+    base_opt: Option<&mut Rb>,
     ours_r: &mut R1,
     theirs_r: &mut R2,
     their_label: &str,
@@ -92,27 +94,68 @@ pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
         let (p1, idx1) = spool_tree_to_temp(ours_r, "ours")?;
         let (p2, idx2) = spool_tree_to_temp(theirs_r, "theirs")?;
 
+        let mut base_spool: Option<(PathBuf, BTreeMap<String, (u64, u64)>)> = None;
+        if let Some(br) = base_opt {
+            let mut mb = [0u8; 8];
+            if br.read_exact(&mut mb).is_ok() && &mb == TREE_MAGIC {
+                if let Ok(sp) = spool_tree_to_temp(br, "base") {
+                    base_spool = Some(sp);
+                }
+            }
+        }
+
         let res = (|| -> io::Result<usize> {
             let mut f1 = File::open(&p1)?;
             let mut f2 = File::open(&p2)?;
-            let mut conflicts = 0;
+            let mut fb_opt = match &base_spool {
+                Some((pb, _)) => Some(File::open(pb)?),
+                None => None,
+            };
+            let idx_base = base_spool.as_ref().map(|(_, m)| m);
 
+            let mut all_paths: BTreeSet<String> = idx1.keys().cloned().chain(idx2.keys().cloned()).collect();
+            if let Some(ib) = idx_base {
+                all_paths.extend(ib.keys().cloned());
+            }
+
+            let mut conflicts = 0;
             out.write_all(TREE_MAGIC)?;
 
-            for (path, &(off1, len1)) in &idx1 {
-                match idx2.get(path) {
-                    None => write_tree_entry(out, path, &mut f1, off1, len1)?,
-                    Some(&(off2, len2)) if len1 == len2 && files_equal(&mut f1, off1, &mut f2, off2, len1)? => {
-                        // Одинаковые файлы сохраняются без изменений и без конфликтных маркеров
-                        write_tree_entry(out, path, &mut f1, off1, len1)?;
-                    }
-                    Some(&(off2, len2)) => {
+            for path in all_paths {
+                let e_base = idx_base.and_then(|ib| ib.get(&path)).copied();
+                let e1 = idx1.get(&path).copied();
+                let e2 = idx2.get(&path).copied();
+
+                match (e_base, e1, e2) {
+                    // 1. Файл есть в обеих ветках
+                    (eb, Some((off1, len1)), Some((off2, len2))) => {
+                        // Полностью идентичны в обеих ветках
+                        if len1 == len2 && files_equal(&mut f1, off1, &mut f2, off2, len1)? {
+                            write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                            continue;
+                        }
+                        // Проверяем относительно общего предка (3-way)
+                        if let (Some((offb, lenb)), Some(fb)) = (eb, fb_opt.as_mut()) {
+                            let ours_unchanged = len1 == lenb && files_equal(&mut f1, off1, fb, offb, len1)?;
+                            let theirs_unchanged = len2 == lenb && files_equal(&mut f2, off2, fb, offb, len2)?;
+                            if ours_unchanged && !theirs_unchanged {
+                                // Изменилось только в theirs -> берём theirs без конфликта
+                                write_tree_entry(out, &path, &mut f2, off2, len2)?;
+                                continue;
+                            }
+                            if theirs_unchanged && !ours_unchanged {
+                                // Изменилось только в ours -> оставляем ours без конфликта
+                                write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                                continue;
+                            }
+                        }
+
+                        // Настоящий конфликт: обе ветки независимо изменили файл
                         conflicts += 1;
                         match strategy {
-                            Some("theirs") => write_tree_entry(out, path, &mut f2, off2, len2)?,
-                            Some("ours") => write_tree_entry(out, path, &mut f1, off1, len1)?,
+                            Some("theirs") => write_tree_entry(out, &path, &mut f2, off2, len2)?,
+                            Some("ours") => write_tree_entry(out, &path, &mut f1, off1, len1)?,
                             _ => {
-                                // Для текстовых файлов до 1 МБ формируем классические маркеры конфликта
                                 if len1 <= 1024 * 1024 && len2 <= 1024 * 1024 {
                                     let (mut b1, mut b2) = (vec![0u8; len1 as usize], vec![0u8; len2 as usize]);
                                     f1.seek(SeekFrom::Start(off1))?;
@@ -126,23 +169,44 @@ pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
                                             t2.trim_end_matches(['\r', '\n']),
                                             their_label
                                         );
-                                        write_raw_tree_entry(out, path, merged_txt.as_bytes())?;
+                                        write_raw_tree_entry(out, &path, merged_txt.as_bytes())?;
                                         continue;
                                     }
                                 }
-                                // Для бинарных или крупных файлов сохраняем обе версии
-                                write_tree_entry(out, path, &mut f1, off1, len1)?;
+                                write_tree_entry(out, &path, &mut f1, off1, len1)?;
                                 let conflict_path = format!("{}.conflict.{}", path, their_label);
                                 write_tree_entry(out, &conflict_path, &mut f2, off2, len2)?;
                             }
                         }
                     }
-                }
-            }
-
-            for (path, &(off2, len2)) in &idx2 {
-                if !idx1.contains_key(path) {
-                    write_tree_entry(out, path, &mut f2, off2, len2)?;
+                    // 2. Файл есть только в ours
+                    (Some((offb, lenb)), Some((off1, len1)), None) => {
+                        if let Some(fb) = fb_opt.as_mut() {
+                            if len1 == lenb && files_equal(&mut f1, off1, fb, offb, len1)? {
+                                // В ours не менялся, в theirs удалён -> удаляем чисто
+                                continue;
+                            }
+                        }
+                        write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                    }
+                    (None, Some((off1, len1)), None) => {
+                        write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                    }
+                    // 3. Файл есть только в theirs
+                    (Some((offb, lenb)), None, Some((off2, len2))) => {
+                        if let Some(fb) = fb_opt.as_mut() {
+                            if len2 == lenb && files_equal(&mut f2, off2, fb, offb, len2)? {
+                                // В theirs не менялся, в ours удалён -> оставляем удалённым
+                                continue;
+                            }
+                        }
+                        write_tree_entry(out, &path, &mut f2, off2, len2)?;
+                    }
+                    (None, None, Some((off2, len2))) => {
+                        write_tree_entry(out, &path, &mut f2, off2, len2)?;
+                    }
+                    // 4. Удалён в обеих ветках
+                    (_, None, None) => {}
                 }
             }
 
@@ -150,22 +214,23 @@ pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
             out.flush()?;
             Ok(conflicts)
         })();
-
-        let _ = fs::remove_file(&p1);
-        let _ = fs::remove_file(&p2);
-        return res;
-    }
-
-    match strategy {
-        Some("theirs") => {
-            out.write_all(&m2)?;
-            io::copy(theirs_r, out)?;
-        }
-        _ => {
-            out.write_all(&m1)?;
-            io::copy(ours_r, out)?;
-        }
-    }
-    out.flush()?;
-    Ok(1)
+let _ = fs::remove_file(&p1);
+let _ = fs::remove_file(&p2);
+if let Some((pb, _)) = base_spool {
+let _ = fs::remove_file(&pb);
+}
+return res;
+}
+match strategy {
+Some("theirs") => {
+out.write_all(&m2)?;
+io::copy(theirs_r, out)?;
+}
+_ => {
+out.write_all(&m1)?;
+io::copy(ours_r, out)?;
+}
+}
+out.flush()?;
+Ok(1)
 }
