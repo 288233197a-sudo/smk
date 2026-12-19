@@ -501,3 +501,84 @@ fn test_chained_merge_ancestry_via_second_parent_and_wal_parents() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_crisscross_recursive_merge_and_crash_before_commit_parents_rollback() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("crisscross_wal");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // 1. Criss-cross merge:
+    // v1 (общий корень)
+    fs::write(dir.join("a.txt"), b"init_a\n").unwrap();
+    fs::write(dir.join("b.txt"), b"init_b\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v2 на branch_b: меняет b.txt
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "branch_b", "-s"]).status().unwrap().success());
+    fs::write(dir.join("b.txt"), b"from_b\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v3 на main: меняет a.txt
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    fs::write(dir.join("a.txt"), b"from_a\n").unwrap();
+    fs::write(dir.join("b.txt"), b"init_b\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Первый перекрёстный merge: вливаем branch_b (v2) в main (v3) -> v4 (родители v3, v2)
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "branch_b"]).status().unwrap().success());
+
+    // Второй перекрёстный merge: переключаемся на branch_b (v2) и вливаем v3 -> v5 (родители v2, v3)
+    // Теперь между main (v4) и branch_b (v5) сразу ДВА лучших общих предка: v2 и v3 (criss-cross)!
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "branch_b", "-s"]).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "main~1"]).status().unwrap().success());
+
+    // Меняем b.txt на branch_b (v6) и делаем финальный criss-cross merge в main (v4)
+    fs::write(dir.join("a.txt"), b"from_a\n").unwrap();
+    fs::write(dir.join("b.txt"), b"final_b\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    let cc_merge = Command::new(bin).arg("--repo").arg(&repo).args(["merge", "branch_b"]).output().unwrap();
+    assert!(cc_merge.status.success());
+
+    // 2. Тест принудительного падения процесса ПОСЛЕ записи второго родителя в parents.tsv, но ДО tx.commit()
+    let parents_before = fs::read_to_string(repo.join("parents.tsv")).unwrap();
+    let pack_len_before = fs::metadata(repo.join("cas.pack")).unwrap().len();
+    let meta_len_before = fs::metadata(repo.join("meta.tsv")).unwrap().len();
+    let idx_before = fs::read(repo.join("cas.idx")).unwrap();
+    let refs_before = fs::read(repo.join("refs.tsv")).unwrap();
+    let fed_before = fs::read(repo.join("federation_state.tsv")).unwrap_or_default();
+    let max_ver_before = 7u32;
+
+    // Формируем активный wal.log (SMKWAL v4) состояния до незавершённого merge
+    let mut wal = Vec::new();
+    wal.extend_from_slice(b"SMKWAL\x04\x00");
+    wal.extend_from_slice(&pack_len_before.to_le_bytes());
+    wal.extend_from_slice(&meta_len_before.to_le_bytes());
+    wal.extend_from_slice(&max_ver_before.to_le_bytes());
+    wal.extend_from_slice(&(idx_before.len() as u32).to_le_bytes());
+    wal.extend_from_slice(&idx_before);
+    wal.extend_from_slice(&(refs_before.len() as u32).to_le_bytes());
+    wal.extend_from_slice(&refs_before);
+    wal.extend_from_slice(&(fed_before.len() as u32).to_le_bytes());
+    wal.extend_from_slice(&fed_before);
+    wal.extend_from_slice(&(parents_before.len() as u32).to_le_bytes());
+    wal.extend_from_slice(parents_before.as_bytes());
+    fs::write(repo.join("wal.log"), &wal).unwrap();
+
+    // Имитируем запись второго родителя в parents.tsv и незавершённой маски v8 прямо перед падением до tx.commit()
+    fs::write(repo.join("parents.tsv"), format!("{}8\t6\n", parents_before)).unwrap();
+    fs::write(repo.join("masks/v8.smask"), b"UNCOMMITTED_MERGE_MASK").unwrap();
+
+    // Следующий запуск smk должен откатить parents.tsv и удалить v8.smask
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("log").status().unwrap().success());
+    assert_eq!(fs::read_to_string(repo.join("parents.tsv")).unwrap(), parents_before);
+    assert!(!repo.join("masks/v8.smask").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+}
