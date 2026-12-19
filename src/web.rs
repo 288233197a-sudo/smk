@@ -68,9 +68,9 @@ fn parse_form(body: &str) -> HashMap<String, String> {
     map
 }
 
-fn parse_tree_entries(data: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+fn inspect_tree_stream<R: Read>(r: &mut R, target: Option<&str>, max_prev: usize) -> io::Result<(Vec<(String, u64)>, Option<(String, u64, Vec<u8>)>)> {
     let mut files = Vec::new();
-    let mut r = &data[TREE_MAGIC.len()..];
+    let mut selected = None;
     let mut len_buf = [0u8; 2];
     loop {
         r.read_exact(&mut len_buf)?;
@@ -83,12 +83,12 @@ fn parse_tree_entries(data: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
         let path = String::from_utf8_lossy(&p_bytes).into_owned();
         let mut size_buf = [0u8; 8];
         r.read_exact(&mut size_buf)?;
-        let size = u64::from_le_bytes(size_buf) as usize;
-        let mut content = vec![0u8; size];
+        let size = u64::from_le_bytes(size_buf);
+        files.push((path.clone(), size)); if target == Some(path.as_str()) { let take = (size as usize).min(max_prev); let mut prev = vec![0u8; take]; r.read_exact(&mut prev)?; let rem = size.saturating_sub(take as u64); if rem > 0 { io::copy(&mut r.by_ref().take(rem), &mut io::sink())?; } selected = Some((path, size, prev)); } else { io::copy(&mut r.by_ref().take(size), &mut io::sink())?; } } Ok((files, selected)) } /*
         r.read_exact(&mut content)?;
         files.push((path, content));
     }
-    Ok(files)
+    */
 }
 
 // Безопасный конструктор HTML-тегов без угловых скобок в литералах
@@ -496,4 +496,5 @@ let _ = handle_client(repo, stream);
 }
 Ok(())
 }
+
 

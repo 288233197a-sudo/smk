@@ -38,9 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new CAS storage and epoch index
     Init,
-    /// Record a new epoch snapshot from a file, directory, or stdin
     Snap {
         input: Option<PathBuf>,
         #[arg(short, long, default_value = "snapshot")]
@@ -48,65 +46,51 @@ enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
-    /// Assemble and stream an epoch directly to stdout in O(1) RAM
     Stream {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    /// Materialize an epoch as a file or directory on disk
     Checkout {
         rev: String,
         output: PathBuf,
     },
-    /// Merge another branch or epoch into the current HEAD
     Merge {
         source: String,
         #[arg(long, help = "Conflict resolution strategy: ours | theirs")]
         strategy: Option<String>,
     },
-    /// Rebase an epoch onto a different base epoch without unpacking data
     Rebase {
         rev: String,
         #[arg(long)]
         onto: String,
     },
-    /// Compare two epochs at the .smask metadata level (Zero-CAS read)
     Diff {
         rev1: String,
         rev2: String,
     },
-    /// List, create, or switch branches
     Branch {
         name: Option<String>,
         #[arg(short, long)]
         switch: bool,
     },
-    /// List or create immutable tags
     Tag {
         name: Option<String>,
         rev: Option<String>,
     },
-    /// Show chronological epoch history
     Log,
-    /// Compact cas.pack and purge unreferenced chunks
     Gc,
-    /// Stream-import full commit history from an existing Git repository
     ImportGit {
         git_repo: PathBuf,
     },
-    /// Push missing chunks and .smask to a remote host over SSH
     Push {
         remote: String,
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    /// Pull missing chunks and .smask from a remote host over SSH
     Pull {
         remote: String,
         version: u32,
     },
-    #[command(hide = true)]
-    /// Start a lightweight built-in web UI for browsing epochs and trees
     Web {
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
@@ -148,17 +132,28 @@ impl<R: Read> FastCdc<R> {
         while self.buf.len() < MAX_CHUNK && !self.eof {
             let mut tmp = [0u8; 32 * 1024];
             let n = self.reader.read(&mut tmp)?;
-            if n == 0 { self.eof = true; } else { self.buf.extend_from_slice(&tmp[..n]); }
+            if n == 0 {
+                self.eof = true;
+            } else {
+                self.buf.extend_from_slice(&tmp[..n]);
+            }
         }
-        if self.buf.is_empty() { return Ok(None); }
-        if self.buf.len() <= MIN_CHUNK { return Ok(Some(std::mem::take(&mut self.buf))); }
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        if self.buf.len() <= MIN_CHUNK {
+            return Ok(Some(std::mem::take(&mut self.buf)));
+        }
 
         let limit = self.buf.len().min(MAX_CHUNK);
         let mut hash: u64 = 0;
         let mut cut = limit;
         for i in 0..limit {
             hash = (hash << 1).wrapping_add(self.gear[self.buf[i] as usize]);
-            if i >= MIN_CHUNK && (hash & AVG_MASK) == 0 { cut = i + 1; break; }
+            if i >= MIN_CHUNK && (hash & AVG_MASK) == 0 {
+                cut = i + 1;
+                break;
+            }
         }
         Ok(Some(self.buf.drain(..cut).collect()))
     }
@@ -166,7 +161,9 @@ impl<R: Read> FastCdc<R> {
 
 pub fn map_pack(repo: &Path) -> io::Result<Option<Mmap>> {
     let file = File::open(repo.join("cas.pack"))?;
-    if file.metadata()?.len() == 0 { return Ok(None); }
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
     Ok(Some(unsafe { Mmap::map(&file)? }))
 }
 
@@ -181,7 +178,9 @@ pub fn slice_entry<'a>(mmap: &'a Mmap, entry: CasEntry) -> io::Result<&'a [u8]> 
 pub fn load_index(repo: &Path) -> io::Result<HashMap<[u8; 32], CasEntry>> {
     let mut map = HashMap::new();
     let idx_path = repo.join("cas.idx");
-    if !idx_path.exists() { return Ok(map); }
+    if !idx_path.exists() {
+        return Ok(map);
+    }
     for rec in fs::read(idx_path)?.chunks_exact(44) {
         let mut h = [0u8; 32];
         h.copy_from_slice(&rec[0..32]);
@@ -193,20 +192,24 @@ pub fn load_index(repo: &Path) -> io::Result<HashMap<[u8; 32], CasEntry>> {
 }
 
 pub fn save_index(repo: &Path, index: &HashMap<[u8; 32], CasEntry>) -> io::Result<()> {
-    let mut f = File::create(repo.join("cas.idx"))?;
+    let mut f = BufWriter::new(File::create(repo.join("cas.idx"))?);
     for (h, e) in index {
         f.write_all(h)?;
         f.write_all(&e.offset.to_le_bytes())?;
         f.write_all(&e.len.to_le_bytes())?;
     }
-    Ok(())
+    f.flush()
 }
 
 pub fn get_versions(repo: &Path) -> io::Result<Vec<u32>> {
     let mut v = Vec::new();
     for entry in fs::read_dir(repo.join("masks"))? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(id) = name.strip_prefix('v').and_then(|s| s.strip_suffix(".smask")).and_then(|n| n.parse().ok()) {
+        if let Some(id) = name
+            .strip_prefix('v')
+            .and_then(|s| s.strip_suffix(".smask"))
+            .and_then(|n| n.parse::<u32>().ok())
+        {
             v.push(id);
         }
     }
@@ -247,8 +250,10 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
     let mut referenced_bases: HashSet<[u8; 32]> = HashSet::new();
     let mut instructions: Vec<Inst> = Vec::new();
 
-    let mut new_chunks_buf: Vec<u8> = Vec::new();
-    let mut pack_offset = fs::metadata(repo.join("cas.pack"))?.len();
+    // True O(1) RAM: stream new chunks directly to cas.pack on disk via BufWriter
+    let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
+    let mut pack_offset = pack_file.metadata()?.len();
+    let mut pack_writer = BufWriter::with_capacity(MAX_CHUNK * 2, pack_file);
     let (mut new_b, mut dedup_b, mut patch_count, mut patch_bytes) = (0u64, 0u64, 0usize, 0usize);
 
     while let Some(chunk) = cdc.next_chunk()? {
@@ -299,26 +304,29 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
             continue;
         }
 
-        let entry = CasEntry { offset: pack_offset, len: chunk.len() as u32 };
+        let entry = CasEntry {
+            offset: pack_offset,
+            len: chunk.len() as u32,
+        };
         pack_offset += chunk.len() as u64;
-        new_chunks_buf.extend_from_slice(&chunk);
+        pack_writer.write_all(&chunk)?;
         index.insert(hash, entry);
         new_b += chunk.len() as u64;
         referenced_bases.insert(hash);
 
- let idx = *dict_map.entry(hash).or_insert_with(|| {
-let i = dict_list.len() as u32;
-dict_list.push((hash, entry));
-i
-});
-instructions.push(Inst::Keep(idx));
-}
-drop(existing_mmap);
-if !new_chunks_buf.is_empty() {
-let mut pack = OpenOptions::new().append(true).open(repo.join("cas.pack"))?;
-pack.write_all(&new_chunks_buf)?;
-}
-save_index(repo, &index)?;
+        let idx = *dict_map.entry(hash).or_insert_with(|| {
+            let i = dict_list.len() as u32;
+            dict_list.push((hash, entry));
+            i
+        });
+        instructions.push(Inst::Keep(idx));
+    }
+
+    pack_writer.flush()?;
+    drop(pack_writer);
+    drop(existing_mmap);
+
+ save_index(repo, &index)?;
 let drops: Vec<[u8; 32]> = base_hashes_set
 .into_iter()
 .filter(|h| !referenced_bases.contains(h))
@@ -349,7 +357,9 @@ let mmap_opt = map_pack(repo)?;
 let mut hasher = Sha256::new();
 let mut patch_out = Vec::with_capacity(MAX_CHUNK);
 for inst in smask.instructions {
-let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
+let mmap = mmap_opt
+.as_ref()
+.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
 match inst {
 Inst::Keep(idx) => {
 let (expected_h, entry) = smask.dict[idx as usize];
@@ -366,8 +376,7 @@ let base_slice = slice_entry(mmap, entry)?;
 if Sha256::digest(base_slice).as_slice() != expected_h {
 return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted base chunk for PATCH"));
 }
-let delta_ref: &[u8] = delta.as_slice();
-apply_delta(base_slice, delta_ref, &mut patch_out)
+apply_delta(base_slice, delta.as_slice(), &mut patch_out)
 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 hasher.update(&patch_out);
 writer.write_all(&patch_out)?;
@@ -399,19 +408,38 @@ io::copy(&mut pipe_r, &mut out_file)?;
 out_file.flush()?;
 eprintln!("[smk] checked out {} (v{}) as file -> {}", rev, version, output.display());
 }
-producer.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Decoder thread panicked"))??;
+producer
+.join()
+.map_err(|_| io::Error::new(io::ErrorKind::Other, "Decoder thread panicked"))??;
 Ok(())
 }
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
 let ours_ver = r.resolve("HEAD")?;
 let theirs_ver = r.resolve(source)?;
-let mut ours_buf = Vec::new();
-let mut theirs_buf = Vec::new();
-stream_to_writer(repo, ours_ver, &mut ours_buf)?;
-stream_to_writer(repo, theirs_ver, &mut theirs_buf)?;
-let (merged_bytes, conflicts) = merge::merge_streams(&ours_buf, &theirs_buf, source, strategy)?;
-let msg = format!("merge '{}' (v{}) into {} (conflicts: {})", source, theirs_ver, r.head, conflicts);
-ingest_stream(repo, merged_bytes.as_slice(), Some(ours_ver), &msg)?;
+let (mut r1, mut w1) = io::pipe()?;
+let (mut r2, mut w2) = io::pipe()?;
+let (mut r_out, mut w_out) = io::pipe()?;
+let repo1 = repo.to_path_buf();
+let repo2 = repo.to_path_buf();
+let src_label = source.to_string();
+let strat_owned = strategy.map(|s| s.to_string());
+let t1 = std::thread::spawn(move || -> io::Result<()> {
+stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
+});
+let t2 = std::thread::spawn(move || -> io::Result<()> {
+stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
+});
+let t_merge = std::thread::spawn(move || -> io::Result<usize> {
+let mut bw = BufWriter::new(&mut w_out);
+merge::merge_streams_streaming(&mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
+});
+let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
+ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
+t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
+t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
+let conflicts = t_merge
+.join()
+.map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
 if conflicts > 0 {
 eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
 }
@@ -439,10 +467,19 @@ patch_b += delta.len();
 }
 }
 for (h, len) in &map2 {
-if map1.contains_key(h) { keep_c += 1; keep_b += *len as u64; } else { ins_c += 1; ins_b += *len as u64; }
+if map1.contains_key(h) {
+keep_c += 1;
+keep_b += *len as u64;
+} else {
+ins_c += 1;
+ins_b += *len as u64;
+}
 }
 for (h, len) in &map1 {
-if !map2.contains_key(h) { drop_c += 1; drop_b += *len as u64; }
+if !map2.contains_key(h) {
+drop_c += 1;
+drop_b += *len as u64;
+}
 }
 println!("=== Diff v{} -> v{} (Zero-CAS metadata) ===", v1, v2);
 println!("KEEP   : {} chunks ({} B)", keep_c, keep_b);
@@ -456,7 +493,12 @@ let path = mask_path(repo, version);
 let mut smask = Smask::from_file(&path)?;
 let onto_m = Smask::from_file(&mask_path(repo, onto))?;
 let cur_hashes: HashSet<[u8; 32]> = smask.dict.iter().map(|(h, _)| *h).collect();
-smask.drops = onto_m.dict.into_iter().filter(|(h, _)| !cur_hashes.contains(h)).map(|(h, _)| h).collect();
+smask.drops = onto_m
+.dict
+.into_iter()
+.filter(|(h, _)| !cur_hashes.contains(h))
+.map(|(h, _)| h)
+.collect();
 smask.base_epoch_id = onto;
 fs::write(&path, smask.to_bytes())?;
 eprintln!("[smk] rebased v{} --onto v{} (DROP: {})", version, onto, smask.drops.len());
@@ -467,7 +509,9 @@ let mut live = HashSet::new();
 let mut masks = Vec::new();
 for v in get_versions(repo)? {
 let m = Smask::from_file(&mask_path(repo, v))?;
-for (h, _) in &m.dict { live.insert(*h); }
+for (h, _) in &m.dict {
+live.insert(*h);
+}
 masks.push(m);
 }
 let old_idx = load_index(repo)?;
@@ -496,7 +540,9 @@ fs::rename(&tmp_path, repo.join("cas.pack"))?;
 save_index(repo, &new_idx)?;
 for mut m in masks {
 for (h, e) in &mut m.dict {
-if let Some(&upd) = new_idx.get(h) { *e = upd; }
+if let Some(&upd) = new_idx.get(h) {
+*e = upd;
+}
 }
 fs::write(mask_path(repo, m.epoch_id), m.to_bytes())?;
 }
@@ -505,7 +551,8 @@ Ok(())
 }
 pub fn cmd_import_git(repo: &Path, git_repo: &Path) -> io::Result<()> {
 let out = Command::new("git")
-.arg("-C").arg(git_repo)
+.arg("-C")
+.arg(git_repo)
 .args(["log", "--reverse", "--format=%H %s"])
 .output()?;
 if !out.status.success() {
@@ -515,7 +562,8 @@ let log = String::from_utf8_lossy(&out.stdout);
 for line in log.lines().filter(|l| !l.trim().is_empty()) {
 let (hash, msg) = line.split_once(' ').unwrap_or((line, ""));
 let mut child = Command::new("git")
-.arg("-C").arg(git_repo)
+.arg("-C")
+.arg(git_repo)
 .args(["archive", "--format=tar", hash])
 .stdout(Stdio::piped())
 .spawn()?;
@@ -536,7 +584,10 @@ tags: Default::default(),
 match cli.command {
 Commands::Init => cmd_init(&cli.repo),
 Commands::Snap { input, message, base } => {
-let base_ver = match base { Some(b) => Some(r.resolve(&b)?), None => None };
+let base_ver = match base {
+Some(b) => Some(r.resolve(&b)?),
+None => None,
+};
 match input {
 Some(p) if p.is_dir() => {
 let (pipe_r, mut pipe_w) = io::pipe()?;
@@ -546,7 +597,9 @@ let mut bw = BufWriter::new(&mut pipe_w);
 tree::stream_dir(&dir_path, &mut bw)
 });
 let res = ingest_stream(&cli.repo, pipe_r, base_ver, &message);
-feeder.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Directory stream failed"))??;res.map(|_| ())
+feeder
+.join()
+.map_err(|_| io::Error::new(io::ErrorKind::Other, "Directory stream failed"))??;res.map(|_| ())
 }
 Some(p) => ingest_stream(&cli.repo, File::open(p)?, base_ver, &message).map(|_| ()),
 None => ingest_stream(&cli.repo, io::stdin(), base_ver, &message).map(|_| ()),
@@ -571,10 +624,7 @@ Commands::ImportGit { git_repo } => cmd_import_git(&cli.repo, &git_repo),
 Commands::Push { remote, rev } => net::cmd_push(&cli.repo, &remote, r.resolve(&rev)?),
 Commands::Pull { remote, version } => net::cmd_pull(&cli.repo, &remote, version),
 Commands::Web { port } => web::cmd_web(&cli.repo, port),
-        Commands::Serve => net::cmd_serve(&cli.repo),
+Commands::Serve => net::cmd_serve(&cli.repo),
 }
 }
-
-
-
 

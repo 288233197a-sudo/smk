@@ -1,8 +1,9 @@
+use blake3;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
-pub const MAGIC: &[u8; 6] = b"SMASK\x01";
+pub const MAGIC: &[u8; 8] = b"SMASK\x00\x01\x00";
 
 #[derive(Clone, Copy, Debug)]
 pub struct CasEntry {
@@ -25,108 +26,145 @@ pub struct Smask {
     pub drops: Vec<[u8; 32]>,
 }
 
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
 impl Smask {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(MAGIC);
-        buf.extend_from_slice(&self.epoch_id.to_le_bytes());
-        buf.extend_from_slice(&self.base_epoch_id.to_le_bytes());
-        buf.extend_from_slice(&self.target_sha256);
-        buf.extend_from_slice(&(self.dict.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.instructions.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.drops.len() as u32).to_le_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&self.epoch_id.to_le_bytes());
+        body.extend_from_slice(&self.base_epoch_id.to_le_bytes());
+        body.extend_from_slice(&self.target_sha256);
 
+        body.extend_from_slice(&(self.dict.len() as u32).to_le_bytes());
         for (hash, entry) in &self.dict {
-            buf.extend_from_slice(hash);
-            buf.extend_from_slice(&entry.len.to_le_bytes());
-            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            body.extend_from_slice(hash);
+            body.extend_from_slice(&entry.offset.to_le_bytes());
+            body.extend_from_slice(&entry.len.to_le_bytes());
         }
 
+        body.extend_from_slice(&(self.instructions.len() as u32).to_le_bytes());
         for inst in &self.instructions {
             match inst {
                 Inst::Keep(idx) => {
-                    buf.push(0x01);
-                    buf.extend_from_slice(&idx.to_le_bytes());
+                    body.push(0x01);
+                    body.extend_from_slice(&idx.to_le_bytes());
                 }
                 Inst::Patch { base_idx, delta } => {
-                    buf.push(0x02);
-                    buf.extend_from_slice(&base_idx.to_le_bytes());
-                    buf.extend_from_slice(&(delta.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(delta);
+                    body.push(0x02);
+                    body.extend_from_slice(&base_idx.to_le_bytes());
+                    body.extend_from_slice(&(delta.len() as u32).to_le_bytes());
+                    body.extend_from_slice(delta);
                 }
             }
         }
 
-        for hash in &self.drops {
-            buf.extend_from_slice(hash);
+        body.extend_from_slice(&(self.drops.len() as u32).to_le_bytes());
+        for d in &self.drops {
+            body.extend_from_slice(d);
         }
-        buf.extend_from_slice(blake3::hash(&buf).as_bytes());
-        buf
+
+        let mut out = Vec::with_capacity(8 + body.len() + 32);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&body);
+        let seal = blake3::hash(&out);
+        out.extend_from_slice(seal.as_bytes());
+        out
     }
 
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let data = fs::read(path)?;
-        if data.len() < 90 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Битый .smask"));
+        let raw = fs::read(path)?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> io::Result<Self> {
+        if raw.len() < 8 + 4 + 4 + 32 + 12 + 32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated .smask file"));
         }
-        let (body, footer) = data.split_at(data.len() - 32);
-        if blake3::hash(body).as_bytes() != footer {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Ошибка BLAKE3 .smask"));
+        if &raw[0..8] != MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid .smask magic header"));
         }
-        if &body[0..6] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Неверный Magic"));
+        let payload_end = raw.len() - 32;
+        let expected_seal = &raw[payload_end..];
+        let actual_seal = blake3::hash(&raw[..payload_end]);
+        if actual_seal.as_bytes() != expected_seal {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "BLAKE3 seal verification failed"));
         }
 
-        let epoch_id = u32::from_le_bytes(body[6..10].try_into().unwrap());
-        let base_epoch_id = u32::from_le_bytes(body[10..14].try_into().unwrap());
+        let mut cur = &raw[8..payload_end];
+        let epoch_id = read_u32(&mut cur)?;
+        let base_epoch_id = read_u32(&mut cur)?;
         let mut target_sha256 = [0u8; 32];
-        target_sha256.copy_from_slice(&body[14..46]);
+        cur.read_exact(&mut target_sha256)?;
 
-        let dict_count = u32::from_le_bytes(body[46..50].try_into().unwrap()) as usize;
-        let inst_count = u32::from_le_bytes(body[50..54].try_into().unwrap()) as usize;
-        let drop_count = u32::from_le_bytes(body[54..58].try_into().unwrap()) as usize;
-
-        let mut cur = 58;
-        let mut dict = Vec::with_capacity(dict_count);
-        for _ in 0..dict_count {
+        let dict_len = read_u32(&mut cur)? as usize;
+        let mut dict = Vec::with_capacity(dict_len.min(65536));
+        for _ in 0..dict_len {
             let mut h = [0u8; 32];
-            h.copy_from_slice(&body[cur..cur + 32]);
-            let len = u32::from_le_bytes(body[cur + 32..cur + 36].try_into().unwrap());
-            let offset = u64::from_le_bytes(body[cur + 36..cur + 44].try_into().unwrap());
+            cur.read_exact(&mut h)?;
+            let offset = read_u64(&mut cur)?;
+            let len = read_u32(&mut cur)?;
             dict.push((h, CasEntry { offset, len }));
-            cur += 44;
         }
 
-        let mut instructions = Vec::with_capacity(inst_count);
-        for _ in 0..inst_count {
-            let opcode = body[cur];
-            cur += 1;
-            match opcode {
+        let inst_len = read_u32(&mut cur)? as usize;
+        let mut instructions = Vec::with_capacity(inst_len.min(65536));
+        for _ in 0..inst_len {
+            let mut op = [0u8; 1];
+            cur.read_exact(&mut op)?;
+            match op[0] {
                 0x01 => {
-                    let idx = u32::from_le_bytes(body[cur..cur + 4].try_into().unwrap());
-                    cur += 4;
+                    let idx = read_u32(&mut cur)?;
+                    if (idx as usize) >= dict.len() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "KEEP index out of bounds"));
+                    }
                     instructions.push(Inst::Keep(idx));
                 }
                 0x02 => {
-                    let base_idx = u32::from_le_bytes(body[cur..cur + 4].try_into().unwrap());
-                    let d_len = u32::from_le_bytes(body[cur + 4..cur + 8].try_into().unwrap()) as usize;
-                    cur += 8;
-                    let delta = body[cur..cur + d_len].to_vec();
-                    cur += d_len;
+                    let base_idx = read_u32(&mut cur)?;
+                    if (base_idx as usize) >= dict.len() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH base_idx out of bounds"));
+                    }
+                    let d_len = read_u32(&mut cur)? as usize;
+                    if d_len > cur.len() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH delta length exceeds payload"));
+                    }
+                    let mut delta = vec![0u8; d_len];
+                    cur.read_exact(&mut delta)?;
                     instructions.push(Inst::Patch { base_idx, delta });
                 }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Неизвестный опкод")),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown instruction opcode")),
             }
         }
 
-        let mut drops = Vec::with_capacity(drop_count);
-        for _ in 0..drop_count {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&body[cur..cur + 32]);
-            drops.push(h);
-            cur += 32;
+        let drop_len = read_u32(&mut cur)? as usize;
+        let mut drops = Vec::with_capacity(drop_len.min(65536));
+        for _ in 0..drop_len {
+            let mut d = [0u8; 32];
+            cur.read_exact(&mut d)?;
+            drops.push(d);
         }
 
-        Ok(Self { epoch_id, base_epoch_id, target_sha256, dict, instructions, drops })
+        if !cur.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Trailing unparsed bytes in .smask"));
+        }
+
+        Ok(Self {
+            epoch_id,
+            base_epoch_id,
+            target_sha256,
+            dict,
+            instructions,
+            drops,
+        })
     }
 }
