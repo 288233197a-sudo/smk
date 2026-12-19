@@ -472,6 +472,43 @@ producer
 Ok(())
 }
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
+    let ours_ver = r.resolve("HEAD")?;
+    let theirs_ver = r.resolve(source)?;
+    }
+
+    let (mut d1, mut d2) = (Vec::new(), Vec::new());
+    if stream_to_writer(repo, ours_ver, &mut d1).is_ok() && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
+        && d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC
+    {
+        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
+        r1.copy_from_slice(&d1[8..40]);
+        r2.copy_from_slice(&d2[8..40]);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
+        let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
+        let res = (|| -> io::Result<usize> {
+            dag::checkout_dag(repo, &r1, &p_ours)?;
+            dag::checkout_dag(repo, &r2, &p_theirs)?;
+            let (mut s_ours, mut s_theirs, mut s_merged) = (Vec::new(), Vec::new(), Vec::new());
+            tree::stream_dir(&p_ours, &mut s_ours)?;
+            tree::stream_dir(&p_theirs, &mut s_theirs)?;
+            let conflicts = merge::merge_streams_streaming(&mut s_ours.as_slice(), &mut s_theirs.as_slice(), source, strategy, &mut s_merged)?;
+            let merged_dir = tmp_ws.join("merged");
+            let mut cur = s_merged.as_slice();
+            let mut mg = [0u8; 8];
+            cur.read_exact(&mut mg)?;
+            tree::unpack_tree(&mut cur, &merged_dir)?;
+            dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?;
+            Ok(conflicts)
+        })();
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let conflicts = res?;
+        if conflicts > 0 {
+            eprintln!("[smk] warning: {} conflict(s) saved with conflict markers", conflicts);
+        }
+        return Ok(());
+    }
+    if false {
 let ours_ver = r.resolve("HEAD")?;
 let theirs_ver = r.resolve(source)?;
 let (mut r1, mut w1) = io::pipe()?;
