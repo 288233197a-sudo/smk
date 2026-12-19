@@ -233,6 +233,10 @@ fn build_tree_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, dir: &Path) -> io::Re
 }
 
 pub fn ingest_dir_dag(repo: &Path, root_dir: &Path, base: Option<u32>, message: &str) -> io::Result<u32> {
+    ingest_dir_dag_with_parent(repo, root_dir, base, None, message)
+}
+
+pub fn ingest_dir_dag_with_parent(repo: &Path, root_dir: &Path, base: Option<u32>, second_parent: Option<u32>, message: &str) -> io::Result<u32> {
     let tx = crate::tx::TxGuard::begin(repo)?;
     let mut index = crate::load_index(repo)?;
     let mut r = Refs::load(repo)?;
@@ -306,6 +310,7 @@ let cur_branch = r.head.clone();
 r.branches.insert(cur_branch.clone(), epoch_id);
 r.save(repo)?;
 append_meta_stats(repo, epoch_id, &cur_branch, message, logical_size, patch_cnt, patch_b, new_b)?;
+if let Some(p2) = second_parent { crate::refs::record_merge_parent(repo, epoch_id, p2)?; }
 tx.commit()?;
 eprintln!(
 "[smk] [{}] v{} (Merkle DAG) | root: {:02x}{:02x}{:02x}{:02x}.. | logical: {} B | new: {} B | patch: {} ({} B) | dedup: {} B",
@@ -557,6 +562,9 @@ stats.modified.push(full);
 }
 Ok(())
 }
+
+
+
 
 
 
