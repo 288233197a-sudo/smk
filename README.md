@@ -67,3 +67,12 @@ smk push user@server:/srv/project.smk HEAD
 
 MIT OR Apache-2.0
 
+
+## v0.3.0 Architecture & Features
+
+* **Merkle DAG:** Directories are stored as SHA-256 content-addressed trees (`TreeNode` -> `FileNode` -> `ChunkList`) for `O(log N)` subtree diffing.
+* **LSH-Indexed Adaptive PATCH:** 4-band locality-sensitive hashing finds similar base chunks in `O(1)` time and weighs delta size against reconstruction CPU cost.
+* **Crash-Safe WAL & Repo Locking:** Write-Ahead Logging with `fsync` + atomic `rename` metadata updates, exclusive `repo.lock`, and automatic tail truncation on dirty startup.
+* **Parallel & Resumable Sync:** Multi-worker `smk pull --jobs N` with per-chunk `SHA-256` verification and immediate index persistence.
+* **Virtual Filesystem (`smk read` & `smk mount`):** Read arbitrary byte ranges (`--offset` / `--len`) or mount any revision as a local WebDAV/HTTP-Range drive.
+* **Storage Analytics, Timeline & Artifact Registry (`smk stats` / `smk web`):** Inspect deduplication ratios, visual epoch timelines, and download tagged artifacts via `/artifacts/<tag>`.

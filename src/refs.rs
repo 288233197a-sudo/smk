@@ -49,7 +49,7 @@ impl Refs {
         for (name, ver) in &self.tags {
             out.push_str(&format!("tag\t{}\t{}\n", name, ver));
         }
-        fs::write(repo.join("refs.tsv"), out)
+        crate::tx::atomic_write(&repo.join("refs.tsv"), out.as_bytes())
     }
 
     pub fn resolve(&self, rev: &str) -> io::Result<u32> {
@@ -160,3 +160,4 @@ pub fn cmd_log(repo: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+

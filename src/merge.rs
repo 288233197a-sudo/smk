@@ -1,7 +1,7 @@
 use crate::tree::{sanitize_rel_path, TREE_MAGIC};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 fn spool_tree_to_temp<R: Read>(reader: &mut R, prefix: &str) -> io::Result<(PathBuf, BTreeMap<String, (u64, u64)>)> {

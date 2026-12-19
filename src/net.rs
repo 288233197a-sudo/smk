@@ -1,10 +1,11 @@
 use crate::smask::{CasEntry, Smask};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -37,6 +38,14 @@ fn check_ssh_exit(mut child: std::process::Child) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Other, detail));
     }
     Ok(())
+}
+
+fn append_index_entry(repo: &Path, hash: &[u8; 32], entry: CasEntry) -> io::Result<()> {
+    let mut f = OpenOptions::new().create(true).append(true).open(repo.join("cas.idx"))?;
+    f.write_all(hash)?;
+    f.write_all(&entry.offset.to_le_bytes())?;
+    f.write_all(&entry.len.to_le_bytes())?;
+    f.flush()
 }
 
 pub fn cmd_push(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
@@ -107,10 +116,77 @@ pub fn cmd_push(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn cmd_pull(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
-    let (host, r_path) = parse_remote(remote)?;
-    let mut index = crate::load_index(repo)?;
+fn pull_chunk_batch(
+    host: &str,
+    r_path: &str,
+    version: u32,
+    hashes: &[[u8; 32]],
+    sink: &Arc<Mutex<(std::fs::File, u64, HashMap<[u8; 32], CasEntry>, u64)>>,
+    repo: &Path,
+) -> io::Result<()> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let mut child = Command::new("ssh")
+        .arg(host)
+        .args(["smk", "--repo", r_path, "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
+    let mut sin = BufWriter::new(child.stdin.take().unwrap());
+    let mut sout = BufReader::new(child.stdout.take().unwrap());
+
+    sin.write_all(b"PULL")?;
+    write_u32(&mut sin, version)?;
+    sin.flush()?;
+
+    let mask_len = read_u32(&mut sout)? as usize;
+    if mask_len == 0 {
+        drop(sin);
+        drop(sout);
+        let _ = check_ssh_exit(child);
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Revision not found on remote"));
+    }
+    io::copy(&mut sout.by_ref().take(mask_len as u64), &mut io::sink())?;
+
+    write_u32(&mut sin, hashes.len() as u32)?;
+    for h in hashes {
+        sin.write_all(h)?;
+    }
+    sin.flush()?;
+
+    for h in hashes {
+        let len = read_u32(&mut sout)? as usize;
+        let mut buf = vec![0u8; len];
+        sout.read_exact(&mut buf)?;
+        if Sha256::digest(&buf).as_slice() != h {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SHA-256 mismatch on pulled chunk"));
+        }
+
+        // Resumable Sync: commit each verified chunk immediately to cas.pack and cas.idx
+        let mut guard = sink.lock().unwrap();
+        let offset = guard.1;
+        guard.0.write_all(&buf)?;
+        guard.0.flush()?;
+        let entry = CasEntry { offset, len: len as u32 };
+        guard.1 += len as u64;
+        guard.2.insert(*h, entry);
+        guard.3 += len as u64;
+        append_index_entry(repo, h, entry)?;
+    }
+
+    drop(sin);
+    drop(sout);
+    check_ssh_exit(child)
+}
+
+pub fn cmd_pull_parallel(repo: &Path, remote: &str, version: u32, jobs: usize) -> io::Result<()> {
+    let (host, r_path) = parse_remote(remote)?;
+    let index = crate::load_index(repo)?;
+
+    // 1. Fetch manifest first
     let mut child = Command::new("ssh")
         .arg(host)
         .args(["smk", "--repo", r_path, "serve"])
@@ -135,8 +211,13 @@ pub fn cmd_pull(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
     }
     let mut mask_bytes = vec![0u8; mask_len];
     sout.read_exact(&mut mask_bytes)?;
-    let mut smask = Smask::from_bytes(&mask_bytes)?;
+    write_u32(&mut sin, 0)?;
+    sin.flush()?;
+    drop(sin);
+    drop(sout);
+    check_ssh_exit(child)?;
 
+    let mut smask = Smask::from_bytes(&mask_bytes)?;
     let needed: Vec<[u8; 32]> = smask
         .dict
         .iter()
@@ -144,50 +225,44 @@ pub fn cmd_pull(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
         .map(|(h, _)| *h)
         .collect();
 
-    write_u32(&mut sin, needed.len() as u32)?;
-    for h in &needed {
-        sin.write_all(h)?;
-    }
-    sin.flush()?;
+    let workers = jobs.max(1).min(needed.len().max(1));
+    let pack = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
+    let pack_offset = pack.metadata()?.len();
+    let sink = Arc::new(Mutex::new((pack, pack_offset, index, 0u64)));
 
-    let mut pack = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
-    let mut pack_offset = pack.metadata()?.len();
-    let mut recv_bytes = 0u64;
-
-    for h in &needed {
-        let len = read_u32(&mut sout)? as usize;
-        let mut buf = vec![0u8; len];
-        sout.read_exact(&mut buf)?;
-        if Sha256::digest(&buf).as_slice() != h {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "SHA-256 mismatch on pulled chunk"));
+    if !needed.is_empty() {
+        let chunk_size = (needed.len() + workers - 1) / workers;
+        let mut handles = Vec::new();
+        for batch in needed.chunks(chunk_size) {
+            let b_owned = batch.to_vec();
+            let h_str = host.to_string();
+            let p_str = r_path.to_string();
+            let sink_c = Arc::clone(&sink);
+            let repo_c = repo.to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                pull_chunk_batch(&h_str, &p_str, version, &b_owned, &sink_c, &repo_c)
+            }));
         }
-        pack.write_all(&buf)?;
-        index.insert(*h, CasEntry { offset: pack_offset, len: len as u32 });
-        pack_offset += len as u64;
-        recv_bytes += len as u64;
-    }
-    pack.flush()?;
-
-    for (h, entry) in &mut smask.dict {
-        if let Some(&loc) = index.get(h) {
-            *entry = loc;
+        for handle in handles {
+            handle.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Pull worker panicked"))??;
         }
     }
 
-    crate::save_index(repo, &index)?;
-    fs::create_dir_all(repo.join("masks"))?;
-    fs::write(crate::mask_path(repo, version), smask.to_bytes())?;
-
-    drop(sin);
-    drop(sout);
-    check_ssh_exit(child)?;
+    let guard = sink.lock().unwrap();
+    for (h, e) in &mut smask.dict {
+        if let Some(&upd) = guard.2.get(h) {
+            *e = upd;
+        }
+    }
+    crate::tx::atomic_write(&crate::mask_path(repo, version), &smask.to_bytes())?;
 
     eprintln!(
-        "[smk] pulled v{} <- {} | received {} new chunks ({} B)",
+        "[smk] parallel pull ({} workers) v{} <- {} | received {} new chunks ({} B)",
+        workers,
         version,
         remote,
         needed.len(),
-        recv_bytes
+        guard.3
     );
     Ok(())
 }
@@ -195,22 +270,22 @@ pub fn cmd_pull(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
 pub fn cmd_serve(repo: &Path) -> io::Result<()> {
     let mut sin = BufReader::new(io::stdin().lock());
     let mut sout = BufWriter::new(io::stdout().lock());
-
     let mut cmd = [0u8; 4];
     sin.read_exact(&mut cmd)?;
 
     match &cmd {
         b"PUSH" => {
+            let tx = crate::tx::TxGuard::begin(repo)?;
             let version = read_u32(&mut sin)?;
-            let mask_len = read_u32(&mut sin)? as usize;
-            let mut mask_bytes = vec![0u8; mask_len];
+            let mlen = read_u32(&mut sin)? as usize;
+            let mut mask_bytes = vec![0u8; mlen];
             sin.read_exact(&mut mask_bytes)?;
             let mut smask = Smask::from_bytes(&mask_bytes)?;
 
+            let dcnt = read_u32(&mut sin)? as usize;
             let mut index = crate::load_index(repo)?;
-            let total = read_u32(&mut sin)?;
             let mut missing = Vec::new();
-            for _ in 0..total {
+            for _ in 0..dcnt {
                 let mut h = [0u8; 32];
                 sin.read_exact(&mut h)?;
                 if !index.contains_key(&h) {
@@ -224,66 +299,62 @@ pub fn cmd_serve(repo: &Path) -> io::Result<()> {
             }
             sout.flush()?;
 
-            let mut pack = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
-            let mut pack_offset = pack.metadata()?.len();
-
-            for h in &missing {
+            let mut pack = BufWriter::new(OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?);
+            let mut pack_offset = fs::metadata(repo.join("cas.pack"))?.len();
+            for expected_h in missing {
                 let len = read_u32(&mut sin)? as usize;
-                let mut buf = vec![0u8; len];
-                sin.read_exact(&mut buf)?;
-                if Sha256::digest(&buf).as_slice() != h {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "SHA-256 mismatch on pushed chunk"));
-                }
-                pack.write_all(&buf)?;
-                index.insert(*h, CasEntry { offset: pack_offset, len: len as u32 });
-                pack_offset += len as u64;
-            }
-            pack.flush()?;
-
-            for (h, entry) in &mut smask.dict {
-                if let Some(&loc) = index.get(h) {
-                    *entry = loc;
-                }
-            }
-            crate::save_index(repo, &index)?;
-            fs::create_dir_all(repo.join("masks"))?;
-            fs::write(crate::mask_path(repo, version), smask.to_bytes())?;
-
-            sout.write_all(b"OK")?;
-            sout.flush()?;
-        }
-        b"PULL" => {
-            let version = read_u32(&mut sin)?;
-            let m_path = crate::mask_path(repo, version);
-            if !m_path.exists() {
-                write_u32(&mut sout, 0)?;
-                return sout.flush();
-            }
-            let mask_bytes = fs::read(m_path)?;
-            write_u32(&mut sout, mask_bytes.len() as u32)?;
-            sout.write_all(&mask_bytes)?;
-            sout.flush()?;
-
-            let needed_cnt = read_u32(&mut sin)?;
-            let index = crate::load_index(repo)?;
-            let mmap_opt = crate::map_pack(repo)?;
-
-            for _ in 0..needed_cnt {
-                let mut h = [0u8; 32];
-                sin.read_exact(&mut h)?;
-                let entry = index
-                    .get(&h)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Requested chunk missing in CAS"))?;
-                let mmap = mmap_opt
-                    .as_ref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
-                let slice = crate::slice_entry(mmap, *entry)?;
-                write_u32(&mut sout, slice.len() as u32)?;
-                sout.write_all(slice)?;
-            }
-            sout.flush()?;
-        }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown protocol command")),
-    }
-    Ok(())
+                let mut chunk = vec![0u8; len];
+                sin.read_exact(&mut chunk)?;
+                if Sha256::digest(&chunk).as_slice() != &expected_h {return Err(io::Error::new(io::ErrorKind::InvalidData, "SHA-256 mismatch on pushed chunk"));
 }
+pack.write_all(&chunk)?;
+let entry = CasEntry { offset: pack_offset, len: len as u32 };
+index.insert(expected_h, entry);
+append_index_entry(repo, &expected_h, entry)?;
+pack_offset += len as u64;
+}
+pack.flush()?;
+drop(pack);
+for (h, e) in &mut smask.dict {
+if let Some(&upd) = index.get(h) {
+*e = upd;
+}
+}
+crate::tx::atomic_write(&crate::mask_path(repo, version), &smask.to_bytes())?;
+tx.commit()?;
+sout.write_all(b"OK")?;
+sout.flush()
+}
+b"PULL" => {
+let version = read_u32(&mut sin)?;
+let mpath = crate::mask_path(repo, version);
+if !mpath.exists() {
+write_u32(&mut sout, 0)?;
+return sout.flush();
+}
+let mask_bytes = fs::read(&mpath)?;
+let smask = Smask::from_bytes(&mask_bytes)?;
+write_u32(&mut sout, mask_bytes.len() as u32)?;
+sout.write_all(&mask_bytes)?;
+sout.flush()?;
+let req_cnt = read_u32(&mut sin)? as usize;
+if req_cnt > 0 {
+let mmap_opt = crate::map_pack(repo)?;
+let dict_map: HashMap<[u8; 32], CasEntry> = smask.dict.into_iter().collect();
+for _ in 0..req_cnt {
+let mut h = [0u8; 32];
+sin.read_exact(&mut h)?;
+let entry = dict_map.get(&h).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Requested chunk missing"))?;
+let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
+let slice = crate::slice_entry(mmap, *entry)?;
+write_u32(&mut sout, slice.len() as u32)?;
+sout.write_all(slice)?;
+}
+sout.flush()?;
+}
+Ok(())
+}
+_ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown protocol command")),
+}
+}
+

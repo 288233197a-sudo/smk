@@ -1,3 +1,7 @@
+mod vfs;
+mod stats;
+mod tx;
+mod dag;
 mod delta;
 mod merge;
 mod net;
@@ -7,7 +11,7 @@ mod tree;
 mod web;
 
 use clap::{Parser, Subcommand};
-use delta::{apply_delta, encode_delta, similarity_score, similarity_sketch};
+use delta::{apply_delta, encode_delta, should_use_patch, similarity_score, similarity_sketch};
 use memmap2::Mmap;
 use refs::{append_meta, Refs};
 use sha2::{Digest, Sha256};
@@ -26,7 +30,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "0.2.1",
+    version = "0.3.0",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -78,6 +82,16 @@ enum Commands {
         rev: Option<String>,
     },
     Log,
+    Stats,
+    Read {
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        file: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long)]
+        len: Option<u64>,
+    },
     Gc,
     ImportGit {
         git_repo: PathBuf,
@@ -90,6 +104,14 @@ enum Commands {
     Pull {
         remote: String,
         version: u32,
+        #[arg(short, long, default_value_t = 4)]
+        jobs: usize,
+    },
+    Mount {
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        #[arg(short, long, default_value_t = 8085)]
+        port: u16,
     },
     Web {
         #[arg(short, long, default_value_t = 3000)]
@@ -111,7 +133,7 @@ fn build_gear_table() -> [u64; 256] {
     table
 }
 
-struct FastCdc<R: Read> {
+pub(crate) struct FastCdc<R: Read> {
     reader: BufReader<R>,
     gear: [u64; 256],
     buf: Vec<u8>,
@@ -119,7 +141,7 @@ struct FastCdc<R: Read> {
 }
 
 impl<R: Read> FastCdc<R> {
-    fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             reader: BufReader::with_capacity(MAX_CHUNK * 2, reader),
             gear: build_gear_table(),
@@ -128,7 +150,7 @@ impl<R: Read> FastCdc<R> {
         }
     }
 
-    fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         while self.buf.len() < MAX_CHUNK && !self.eof {
             let mut tmp = [0u8; 32 * 1024];
             let n = self.reader.read(&mut tmp)?;
@@ -192,13 +214,13 @@ pub fn load_index(repo: &Path) -> io::Result<HashMap<[u8; 32], CasEntry>> {
 }
 
 pub fn save_index(repo: &Path, index: &HashMap<[u8; 32], CasEntry>) -> io::Result<()> {
-    let mut f = BufWriter::new(File::create(repo.join("cas.idx"))?);
+    let mut buf = Vec::with_capacity(index.len() * 44);
     for (h, e) in index {
-        f.write_all(h)?;
-        f.write_all(&e.offset.to_le_bytes())?;
-        f.write_all(&e.len.to_le_bytes())?;
+        buf.extend_from_slice(h);
+        buf.extend_from_slice(&e.offset.to_le_bytes());
+        buf.extend_from_slice(&e.len.to_le_bytes());
     }
-    f.flush()
+    tx::atomic_write(&repo.join("cas.idx"), &buf)
 }
 
 pub fn get_versions(repo: &Path) -> io::Result<Vec<u32>> {
@@ -222,6 +244,7 @@ pub fn mask_path(repo: &Path, v: u32) -> PathBuf {
 }
 
 pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message: &str) -> io::Result<u32> {
+    let tx = tx::TxGuard::begin(repo)?;
     let mut index = load_index(repo)?;
     let mut r = Refs::load(repo)?;
     let versions = get_versions(repo)?;
@@ -230,6 +253,7 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
 
     let existing_mmap = map_pack(repo)?;
     let mut base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
+    let mut lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
     let mut base_hashes_set: HashSet<[u8; 32]> = HashSet::new();
 
     if base_id > 0 && mask_path(repo, base_id).exists() {
@@ -238,7 +262,13 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
             for (h, entry) in base_m.dict {
                 base_hashes_set.insert(h);
                 let slice = slice_entry(mmap, entry)?;
-                base_candidates.push((h, entry, similarity_sketch(slice)));
+                let sk = similarity_sketch(slice);
+                let idx = base_candidates.len();
+                base_candidates.push((h, entry, sk));
+                for band in 0..4 {
+                    let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
+                    lsh_buckets[band].entry(key).or_default().push(idx);
+                }
             }
         }
     }
@@ -276,14 +306,29 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
         let mut best_patch: Option<([u8; 32], CasEntry, Vec<u8>)> = None;
 
         if let Some(ref mmap) = existing_mmap {
-            for (b_hash, b_entry, b_sketch) in &base_candidates {
-                if similarity_score(chunk_sketch, *b_sketch) >= 48 {
-                    let b_slice = slice_entry(mmap, *b_entry)?;
-                    let delta = encode_delta(b_slice, &chunk);
-                    if delta.len() * 2 < chunk.len() {
-                        if best_patch.as_ref().map_or(true, |(_, _, d)| delta.len() < d.len()) {
-                            best_patch = Some((*b_hash, *b_entry, delta));
+            let mut seen_cand = HashSet::new();
+            let mut top_cands: Vec<(u32, usize)> = Vec::new();
+            for band in 0..4 {
+                let key = ((chunk_sketch >> (band * 16)) & 0xFFFF) as u16;
+                if let Some(bucket) = lsh_buckets[band].get(&key) {
+                    for &c_idx in bucket.iter().take(16) {
+                        if seen_cand.insert(c_idx) {
+                            let score = similarity_score(chunk_sketch, base_candidates[c_idx].2);
+                            if score >= 48 {
+                                top_cands.push((score, c_idx));
+                            }
                         }
+                    }
+                }
+            }
+            top_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (_, c_idx) in top_cands.into_iter().take(3) {
+                let (b_hash, b_entry, _) = &base_candidates[c_idx];
+                let b_slice = slice_entry(mmap, *b_entry)?;
+                let delta = encode_delta(b_slice, &chunk);
+                if should_use_patch(b_slice.len(), chunk.len(), &delta) {
+                    if best_patch.as_ref().map_or(true, |(_, _, d)| delta.len() < d.len()) {
+                        best_patch = Some((*b_hash, *b_entry, delta));
                     }
                 }
             }
@@ -340,7 +385,7 @@ instructions,
 drops,
 };
 let bytes = smask.to_bytes();
-fs::write(mask_path(repo, epoch_id), &bytes)?;
+tx::atomic_write(&mask_path(repo, epoch_id), &bytes)?;
 let cur_branch = r.head.clone();
 r.branches.insert(cur_branch.clone(), epoch_id);
 r.save(repo)?;
@@ -349,7 +394,8 @@ eprintln!(
 "[smk] [{}] v{} | mask: {} B | new: {} B | patch: {} ({} B) | dedup: {} B",
 cur_branch, epoch_id, bytes.len(), new_b, patch_count, patch_bytes, dedup_b
 );
-Ok(epoch_id)
+tx.commit()?;
+    Ok(epoch_id)
 }
 pub fn stream_to_writer<W: Write>(repo: &Path, version: u32, writer: &mut W) -> io::Result<()> {
 let smask = Smask::from_file(&mask_path(repo, version))?;
@@ -398,7 +444,7 @@ stream_to_writer(&repo_clone, version, &mut bw)
 });
 let mut magic = [0u8; 8];
 pipe_r.read_exact(&mut magic)?;
-if &magic == tree::TREE_MAGIC {
+if &magic == dag::DAG_MAGIC { let mut rh = [0u8; 32]; pipe_r.read_exact(&mut rh)?; dag::checkout_dag(repo, &rh, output)?; eprintln!("[smk] checked out {} (v{}) from Merkle DAG -> {}", rev, version, output.display()); } else if &magic == tree::TREE_MAGIC {
 tree::unpack_tree(&mut pipe_r, output)?;
 eprintln!("[smk] checked out {} (v{}) as directory -> {}", rev, version, output.display());
 } else {
@@ -418,7 +464,7 @@ let ours_ver = r.resolve("HEAD")?;
 let theirs_ver = r.resolve(source)?;
 let (mut r1, mut w1) = io::pipe()?;
 let (mut r2, mut w2) = io::pipe()?;
-let (mut r_out, mut w_out) = io::pipe()?;
+let (r_out, mut w_out) = io::pipe()?;
 let repo1 = repo.to_path_buf();
 let repo2 = repo.to_path_buf();
 let src_label = source.to_string();
@@ -454,6 +500,42 @@ eprintln!("[smk] initialized CAS repository at {} (branch: main)", repo.display(
 Ok(())
 }
 fn cmd_diff(repo: &Path, v1: u32, v2: u32) -> io::Result<()> {
+    let (mut b1, mut b2) = (Vec::new(), Vec::new());
+    if stream_to_writer(repo, v1, &mut b1).is_ok() && stream_to_writer(repo, v2, &mut b2).is_ok()
+        && b1.len() == 40 && b2.len() == 40 && &b1[..8] == dag::DAG_MAGIC && &b2[..8] == dag::DAG_MAGIC
+    {
+        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
+        r1.copy_from_slice(&b1[8..40]);
+        r2.copy_from_slice(&b2[8..40]);
+        let st = dag::diff_dag(repo, &r1, &r2)?;
+        println!("=== Merkle DAG Diff v{} -> v{} (O(log N) subtree skip) ===", v1, v2);
+        println!("Skipped unchanged subtrees : {}", st.skipped_subtrees);
+        for f in &st.added { println!("  + {}", f); }
+        for f in &st.modified { println!("  ~ {}", f); }
+        for f in &st.removed { println!("  - {}", f); }
+        if st.added.is_empty() && st.modified.is_empty() && st.removed.is_empty() { println!("  (no file changes)"); }
+        return Ok(());
+    }
+    let mut b1 = Vec::new();
+    let mut b2 = Vec::new();
+    if stream_to_writer(repo, v1, &mut b1).is_ok() && stream_to_writer(repo, v2, &mut b2).is_ok() {
+        if b1.len() == 40 && b2.len() == 40 && &b1[0..8] == dag::DAG_MAGIC && &b2[0..8] == dag::DAG_MAGIC {
+            let mut r1 = [0u8; 32];
+            let mut r2 = [0u8; 32];
+            r1.copy_from_slice(&b1[8..40]);
+            r2.copy_from_slice(&b2[8..40]);
+            let st = dag::diff_dag(repo, &r1, &r2)?;
+            println!("=== Merkle DAG Diff v{} -> v{} (O(log N) subtree skip) ===", v1, v2);
+            println!("Skipped unchanged subtrees : {}", st.skipped_subtrees);
+            for f in &st.added { println!("  + {}", f); }
+            for f in &st.modified { println!("  ~ {}", f); }
+            for f in &st.removed { println!("  - {}", f); }
+            if st.added.is_empty() && st.modified.is_empty() && st.removed.is_empty() {
+                println!("  (no file changes)");
+            }
+            return Ok(());
+        }
+    }
 let m1 = Smask::from_file(&mask_path(repo, v1))?;
 let m2 = Smask::from_file(&mask_path(repo, v2))?;
 let map1: HashMap<[u8; 32], u32> = m1.dict.into_iter().map(|(h, e)| (h, e.len)).collect();
@@ -505,6 +587,7 @@ eprintln!("[smk] rebased v{} --onto v{} (DROP: {})", version, onto, smask.drops.
 Ok(())
 }
 pub fn cmd_gc(repo: &Path) -> io::Result<()> {
+    let _lock = tx::RepoLock::acquire(repo)?;
 let mut live = HashSet::new();
 let mut masks = Vec::new();
 for v in get_versions(repo)? {
@@ -589,18 +672,7 @@ Some(b) => Some(r.resolve(&b)?),
 None => None,
 };
 match input {
-Some(p) if p.is_dir() => {
-let (pipe_r, mut pipe_w) = io::pipe()?;
-let dir_path = p.clone();
-let feeder = std::thread::spawn(move || -> io::Result<()> {
-let mut bw = BufWriter::new(&mut pipe_w);
-tree::stream_dir(&dir_path, &mut bw)
-});
-let res = ingest_stream(&cli.repo, pipe_r, base_ver, &message);
-feeder
-.join()
-.map_err(|_| io::Error::new(io::ErrorKind::Other, "Directory stream failed"))??;res.map(|_| ())
-}
+Some(p) if p.is_dir() => dag::ingest_dir_dag(&cli.repo, &p, base_ver, &message).map(|_| ()),
 Some(p) => ingest_stream(&cli.repo, File::open(p)?, base_ver, &message).map(|_| ()),
 None => ingest_stream(&cli.repo, io::stdin(), base_ver, &message).map(|_| ()),
 }
@@ -622,10 +694,40 @@ Commands::Log => refs::cmd_log(&cli.repo),
 Commands::Gc => cmd_gc(&cli.repo),
 Commands::ImportGit { git_repo } => cmd_import_git(&cli.repo, &git_repo),
 Commands::Push { remote, rev } => net::cmd_push(&cli.repo, &remote, r.resolve(&rev)?),
-Commands::Pull { remote, version } => net::cmd_pull(&cli.repo, &remote, version),
-Commands::Web { port } => web::cmd_web(&cli.repo, port),
+Commands::Pull { remote, version, jobs } => net::cmd_pull_parallel(&cli.repo, &remote, version, jobs),
+Commands::Mount { rev, port } => vfs::cmd_mount(&cli.repo, &rev, port),
+        Commands::Web { port } => web::cmd_web(&cli.repo, port),
 Commands::Serve => net::cmd_serve(&cli.repo),
+        Commands::Stats => stats::cmd_stats(&cli.repo),
+        Commands::Read { rev, file, offset, len } => {
+            let v = r.resolve(&rev)?;
+            let mut desc = Vec::new();
+            stream_to_writer(&cli.repo, v, &mut desc)?;
+            if desc.len() == 40 && &desc[..8] == dag::DAG_MAGIC {
+                let mut rh = [0u8; 32];
+                rh.copy_from_slice(&desc[8..40]);
+                dag::read_virtual_file(&cli.repo, &rh, &file, offset, len, &mut BufWriter::new(io::stdout().lock()))?;
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "Virtual read requires a Merkle DAG directory epoch"))
+            }
+        }
 }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 

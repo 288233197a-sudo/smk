@@ -146,8 +146,8 @@ fn render_layout(title: &str, status: Option<&str>, body: &str) -> String {
     button.sec{background:#21262d;border-color:#30363d;color:#c9d1d9}";
 
     let nav = format!(
-        "{} &middot; {} &middot; {} &middot; {}",
-        link("/", "Epochs &amp; Snap"),
+        "{} &middot; {} &middot; {} &middot; {} &middot; {}",
+        link("/", "Epochs &amp; Snap"), link("/timeline", "Timeline"),
         link("/diff", "Diff"),
         link("/ops", "Branches &amp; Ops"),
         link("/settings", "Remote &amp; Settings")
@@ -162,14 +162,32 @@ fn render_layout(title: &str, status: Option<&str>, body: &str) -> String {
 fn page_index(repo: &Path, status: Option<&str>) -> io::Result<String> {
     let refs = Refs::load(repo).unwrap_or(Refs { head: "main".into(), branches: Default::default(), tags: Default::default() });
     let desc = fs::read_to_string(repo.join("description.txt")).unwrap_or_else(|_| "Zero-copy streaming CAS repository".into());
-    let pack_size = fs::metadata(repo.join("cas.pack")).map(|m| m.len()).unwrap_or(0);
-    let idx_count = fs::metadata(repo.join("cas.idx")).map(|m| m.len() / 44).unwrap_or(0);
+    let st = crate::stats::compute_stats(repo).unwrap_or(crate::stats::RepoStats {
+        epochs: 0, unique_chunks: 0, physical_bytes: 0, logical_bytes: 0, patch_count: 0, patch_inline_bytes: 0, saved_bytes: 0, ratio: 1.0
+    });
+    let pct = if st.logical_bytes > 0 { (st.saved_bytes as f64 / st.logical_bytes as f64) * 100.0 } else { 0.0 };
 
-    let top = h("div", "class='card'", &format!(
-        "{}{}",
+    let mut reg_rows = tr(&["Artifact Tag".into(), "Epoch".into(), "Direct Download API".into()], true);
+    for (tag_name, ver) in &refs.tags {
+        let art_url = format!("/artifacts/{}", url_encode(tag_name));
+        reg_rows.push_str(&tr(&[
+            h("span", "class='tag'", &esc(tag_name)),
+            link(&format!("/v/{}", ver), &format!("v{}", ver)),
+            link(&art_url, &art_url)
+        ], false));
+    }
+    let reg_block = if refs.tags.is_empty() {
+        String::new()
+    } else {
+        h("div", "class='card'", &format!("{}{}", h("h4", "", "Artifact Registry (Tagged Releases / Models)"), h("table", "", &reg_rows)))
+    };
+
+    let top = format!("{}{}", h("div", "class='card'", &format!(
+        "{}{}{}",
         h("div", "", &h("strong", "", &esc(&desc))),
-        h("div", "class='muted'", &format!("HEAD: {} | CAS Pack: {} B ({} chunks)", h("span", "class='badge'", &esc(&refs.head)), pack_size, idx_count))
-    ));
+        h("div", "class='muted'", &format!("HEAD: {} | Physical CAS: {} B ({} chunks) | Logical: {} B", h("span", "class='badge'", &esc(&refs.head)), st.physical_bytes, st.unique_chunks, st.logical_bytes)),
+        h("div", "class='muted'", &format!("Space Saved: {} B ({:.1}%) | Deduplication Ratio: {:.2}x | Inline PATCHes: {}", st.saved_bytes, pct, st.ratio, st.patch_count))
+    )), reg_block);
 
     let snap_form = h("form", "method='POST' action='/action/snap' class='row'", &format!(
         "{}{}{}{}", inp("input", "File or directory (e.g. ./src)", ""), inp("message", "Snapshot message", "web snapshot"), inp("base", "Base rev (opt)", ""), btn("Snap", false)
@@ -201,6 +219,49 @@ fn page_index(repo: &Path, status: Option<&str>) -> io::Result<String> {
     Ok(render_layout("Repository", status, &format!("{}{}{}", top, snap_card, log_card)))
 }
 
+fn page_timeline(repo: &Path, status: Option<&str>) -> io::Result<String> {
+    let refs = Refs::load(repo).unwrap_or(Refs { head: "main".into(), branches: Default::default(), tags: Default::default() });
+    let versions = crate::get_versions(repo)?;
+    let mut cards = String::new();
+
+    for v in versions.into_iter().rev() {
+        let smask = Smask::from_file(&crate::mask_path(repo, v))?;
+        let mut total_b = 0u64;
+        let mut patch_b = 0u64;
+        let mut patch_c = 0usize;
+        for inst in &smask.instructions {
+            match inst {
+                Inst::Keep(idx) => total_b += smask.dict[*idx as usize].1.len as u64,
+                Inst::Patch { base_idx, delta } => {
+                    patch_c += 1;
+                    patch_b += delta.len() as u64;
+                    total_b += smask.dict[*base_idx as usize].1.len as u64;
+                }
+            }
+        }
+        let mut badges = String::new();
+        for (b, &bv) in &refs.branches { if bv == v { badges.push_str(&h("span", "class='badge'", &esc(b))); } }
+        for (t, &tv) in &refs.tags { if tv == v { badges.push_str(&h("span", "class='tag'", &esc(t))); } }
+
+        let diff_link = if v > 1 { link(&format!("/diff?v1={}&v2={}", v - 1, v), "Compare with prev") } else { String::new() };
+        let hdr = format!(
+            "{} {} &middot; base: v{} &middot; {}",
+            link(&format!("/v/{}", v), &h("strong", "", &format!("Epoch v{}", v))),
+            badges,
+            smask.base_epoch_id,
+            diff_link
+        );
+        let pct_patch = if total_b > 0 { ((patch_b as f64 / total_b as f64) * 100.0).min(100.0) } else { 0.0 };
+        let bar = h("div", "style='background:#21262d;height:8px;border-radius:4px;margin:8px 0;overflow:hidden'", &h("div", &format!("style='background:#3fb950;height:100%;width:{:.1}%'", pct_patch.max(4.0)), ""));
+        let info = h("div", "class='muted'", &format!("Logical: {} B | Dict chunks: {} | Inline PATCHes: {} ({} B) | Dropped: {}", total_b, smask.dict.len(), patch_c, patch_b, smask.drops.len()));
+        cards.push_str(&h("div", "class='card'", &format!("{}{}{}", hdr, bar, info)));
+    }
+
+    if cards.is_empty() {
+        cards = h("div", "class='card'", "No epochs recorded yet.");
+    }
+    Ok(render_layout("Timeline", status, &format!("{}{}", h("h3", "", "SMK Interactive Timeline"), cards)))
+}
 fn page_diff_view(repo: &Path, query: &str, status: Option<&str>) -> io::Result<String> {
     let params = parse_form(query);
     let r1 = params.get("v1").cloned().unwrap_or_else(|| "1".into());
@@ -285,33 +346,56 @@ let cas_card = h("div", "class='card'", &format!("{}{}{}{}", h("h3", "", "CAS St
 Ok(render_layout("Remote & Settings", status, &format!("{}{}{}", net_card, desc_card, cas_card)))
 }
 fn page_epoch(repo: &Path, version: u32, file_filter: Option<&str>) -> io::Result<String> {
-let smask = Smask::from_file(&crate::mask_path(repo, version))?;
-let patch_cnt = smask.instructions.iter().filter(|i| matches!(i, Inst::Patch { .. })).count();
-let mut stream_data = Vec::new();
-crate::stream_to_writer(repo, version, &mut stream_data)?;
-let title_h = h("h3", "", &format!("Epoch v{} {}", version, h("span", "class='muted'", &format!("(base: v{})", smask.base_epoch_id))));
-let meta_p = h("p", "class='muted'", &format!("Dict: {} | Inst: {} (PATCH: {}) | Size: {} B | {}", smask.dict.len(), smask.instructions.len(), patch_cnt, stream_data.len(), link(&format!("/raw/{}", version), "Download stream")));
-let mut out = h("div", "class='card'", &format!("{}{}", title_h, meta_p));
-if stream_data.starts_with(TREE_MAGIC) {
-let files = parse_tree_entries(&stream_data)?;
-if let Some(tf) = file_filter {
-if let Some((_, content)) = files.iter().find(|(p, _)| p == tf) {
-let text = String::from_utf8_lossy(content);
-let hdr = h("h4", "", &format!("{} ({} B) · {}", esc(tf), content.len(), link(&format!("/v/{}", version), "back")));
-out.push_str(&h("div", "class='card'", &format!("{}{}", hdr, h("pre", "", &esc(&text)))));
-return Ok(render_layout(&format!("v{} / {}", version, tf), None, &out));
-}
-}
-let mut rows = tr(&["File".into(), "Size".into()], true);
-for (p, c) in &files {
-rows.push_str(&tr(&[link(&format!("/v/{}?file={}", version, url_encode(p)), &esc(p)), format!("{} B", c.len())], false));
-}
-out.push_str(&h("div", "class='card'", &format!("{}{}", h("h4", "", "Directory Tree"), h("table", "", &rows))));
-} else {
-let preview = String::from_utf8_lossy(&stream_data[..stream_data.len().min(8192)]);
-out.push_str(&h("div", "class='card'", &format!("{}{}", h("h4", "", "Raw Stream Preview (first 8 KB)"), h("pre", "", &esc(&preview)))));
-}
-Ok(render_layout(&format!("v{}", version), None, &out))
+    let smask = Smask::from_file(&crate::mask_path(repo, version))?;
+    let patch_cnt = smask.instructions.iter().filter(|i| matches!(i, Inst::Patch { .. })).count();
+
+    let (mut pipe_r, mut pipe_w) = io::pipe()?;
+    let repo_c = repo.to_path_buf();
+    let prod = std::thread::spawn(move || -> io::Result<()> { crate::stream_to_writer(&repo_c, version, &mut BufWriter::new(&mut pipe_w)) });
+    let mut magic = [0u8; 8];
+    let n_magic = pipe_r.read(&mut magic)?;
+
+    let title_h = h("h3", "", &format!("Epoch v{} {}", version, h("span", "class='muted'", &format!("(base: v{})", smask.base_epoch_id))));
+    let meta_p = h("p", "class='muted'", &format!("Dict: {} | Inst: {} (PATCH: {}) | {}", smask.dict.len(), smask.instructions.len(), patch_cnt, link(&format!("/raw/{}", version), "Download stream")));
+    let mut out = h("div", "class='card'", &format!("{}{}", title_h, meta_p));
+
+    if n_magic == 8 && &magic == crate::dag::DAG_MAGIC {
+        let mut root_h = [0u8; 32];
+        pipe_r.read_exact(&mut root_h)?;
+        let _ = prod.join();
+        let index = crate::load_index(repo)?;
+        let mmap = crate::map_pack(repo)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
+        let entries = crate::dag::parse_tree_node(&mmap, &index, &root_h)?;
+        let mut rows = tr(&["Entry".into(), "Type".into(), "Size".into()], true);
+        for e in entries {
+            let kind = if e.is_dir { "DIR (Merkle)" } else { "FILE (Merkle)" };
+            rows.push_str(&tr(&[esc(&e.name), kind.into(), format!("{} B", e.size)], false));
+        }
+        out.push_str(&h("div", "class='card'", &format!("{}{}", h("h4", "", "Merkle DAG Root"), h("table", "", &rows))));
+    } else if n_magic == 8 && &magic == TREE_MAGIC {
+        let (files, selected) = inspect_tree_stream(&mut pipe_r, file_filter, 65536)?;
+        let _ = prod.join();
+        if let Some((tf, fsize, content)) = selected {
+            let text = String::from_utf8_lossy(&content);
+            let hdr = h("h4", "", &format!("{} ({} B) &middot; {}", esc(&tf), fsize, link(&format!("/v/{}", version), "back")));
+            out.push_str(&h("div", "class='card'", &format!("{}{}", hdr, h("pre", "", &esc(&text)))));
+            return Ok(render_layout(&format!("v{} / {}", version, tf), None, &out));
+        }
+        let mut rows = tr(&["File".into(), "Size".into()], true);
+        for (p, sz) in &files {
+            rows.push_str(&tr(&[link(&format!("/v/{}?file={}", version, url_encode(p)), &esc(p)), format!("{} B", sz)], false));
+        }
+        out.push_str(&h("div", "class='card'", &format!("{}{}", h("h4", "", "Directory Tree"), h("table", "", &rows))));
+    } else {
+        let mut prev_buf = Vec::with_capacity(8192);
+        prev_buf.extend_from_slice(&magic[..n_magic]);
+        io::copy(&mut pipe_r.by_ref().take(8192usize.saturating_sub(n_magic) as u64), &mut prev_buf)?;
+        io::copy(&mut pipe_r, &mut io::sink())?;
+        let _ = prod.join();
+        let preview = String::from_utf8_lossy(&prev_buf);
+        out.push_str(&h("div", "class='card'", &format!("{}{}", h("h4", "", "Raw Stream Preview (first 8 KB)"), h("pre", "", &esc(&preview)))));
+    }
+    Ok(render_layout(&format!("v{}", version), None, &out))
 }
 fn redirect(stream: &mut TcpStream, loc: &str) -> io::Result<()> {
 let resp = format!("HTTP/1.1 303 See Other\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", loc);
@@ -430,7 +514,7 @@ return redirect_msg(&mut stream, "/settings", res);
 "/action/pull" => {
 let remote = form.get("remote").map(|s| s.trim()).unwrap_or("");
 let ver = form.get("version").and_then(|s| parse_u32(s)).unwrap_or(1);
-let res = crate::net::cmd_pull(repo, remote, ver).map(|_| format!("Pulled v{} from {}", ver, remote));
+let res = crate::net::cmd_pull_parallel(repo, remote, ver, 4).map(|_| format!("Pulled v{} from {}", ver, remote));
 return redirect_msg(&mut stream, "/settings", res);
 }
 "/action/desc" => {
@@ -466,7 +550,7 @@ return stream.flush();
 }
 let html_res = if path == "/" {
 page_index(repo, status)
-} else if path == "/diff" {
+} else if path == "/timeline" { page_timeline(repo, status) } else if path == "/diff" {
 page_diff_view(repo, query, status)
 } else if path == "/ops" {
 page_ops(repo, status)
@@ -495,6 +579,12 @@ let _ = handle_client(repo, stream);
 }
 Ok(())
 }
+
+
+
+
+
+
 
 
 
