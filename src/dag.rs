@@ -33,7 +33,7 @@ struct DagBuildCtx<'a, W: Write> {
     dict_list: &'a mut Vec<([u8; 32], CasEntry)>,
     existing_mmap: Option<&'a Mmap>,
     base_candidates: &'a [([u8; 32], CasEntry, u64)],
-    lsh_buckets: &'a [HashMap<u8, Vec<usize>>; 8],
+    lsh_buckets: &'a [HashMap<u16, Vec<usize>>; 4],
     new_b: u64,
     dedup_b: u64,
     patch_cnt: usize,
@@ -120,8 +120,8 @@ fn build_file_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, path: &Path) -> io::R
             let sk = similarity_sketch(&chunk);
             let mut seen = HashSet::new();
             let mut cands: Vec<(u32, usize)> = Vec::new();
-            for band in 0..8 {
-                let key = ((sk >> (band * 8)) & 0xFF) as u8;
+            for band in 0..4 {
+                let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
                 if let Some(bucket) = ctx.lsh_buckets[band].get(&key) {
                     for &idx in bucket.iter().take(16) {
                         if seen.insert(idx) {
@@ -242,7 +242,7 @@ pub fn ingest_dir_dag(repo: &Path, root_dir: &Path, base: Option<u32>, message: 
 
     let existing_mmap = crate::map_pack(repo)?;
     let mut base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
-    let mut lsh_buckets: [HashMap<u8, Vec<usize>>; 8] = std::array::from_fn(|_| HashMap::new());
+    let mut lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = std::array::from_fn(|_| HashMap::new());
 
     if base_id > 0 && crate::mask_path(repo, base_id).exists() {
         let base_m = Smask::from_file(&crate::mask_path(repo, base_id))?;
@@ -253,8 +253,8 @@ pub fn ingest_dir_dag(repo: &Path, root_dir: &Path, base: Option<u32>, message: 
                     let sk = similarity_sketch(slice);
                     let idx = base_candidates.len();
                     base_candidates.push((h, entry, sk));
-  for band in 0..8 {
-let key = ((sk >> (band * 8)) & 0xFF) as u8;
+  for band in 0..4 {
+let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
 lsh_buckets[band].entry(key).or_default().push(idx);
 }
 }
@@ -557,6 +557,7 @@ stats.modified.push(full);
 }
 Ok(())
 }
+
 
 
 

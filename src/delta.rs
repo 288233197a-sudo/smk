@@ -1,36 +1,39 @@
 // Контентно-зависимая 64-битная сигнатура (устойчива к вставкам и сдвигам байтов)
 pub fn similarity_sketch(data: &[u8]) -> u64 {
-    let mut mins = [u8::MAX; 8];
+    let mut mins = [u16::MAX; 4];
     if data.len() < 8 {
         return 0;
     }
-    // Скользящее 8-байтовое окно (шаг 1 байт) -> 8 независимых MinHash-корзин по 8 бит
     for w in data.windows(8) {
         let mut h = u64::from_le_bytes(w.try_into().unwrap());
         h ^= h >> 33;
         h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
         h ^= h >> 33;
-        let band = (h & 7) as usize;
-        let val = (h >> 56) as u8;
+        let band = (h & 3) as usize;
+        let val = (h >> 48) as u16;
         if val < mins[band] {
             mins[band] = val;
         }
     }
-    u64::from_le_bytes(mins)
+    (mins[0] as u64)
+        | ((mins[1] as u64) << 16)
+        | ((mins[2] as u64) << 32)
+        | ((mins[3] as u64) << 48)
 }
+
 pub fn similarity_score(a: u64, b: u64) -> u32 {
-    let ba = a.to_le_bytes();
-    let bb = b.to_le_bytes();
-    let mut matched_bands = 0u32;
-    for i in 0..8 {
-        if ba[i] == bb[i] {
-            matched_bands += 1;
+    let mut matched = 0u32;
+    for band in 0..4 {
+        let va = ((a >> (band * 16)) & 0xFFFF) as u16;
+        let vb = ((b >> (band * 16)) & 0xFFFF) as u16;
+        if va == vb {
+            matched += 1;
         }
     }
-    if matched_bands >= 3 {
-        48 + matched_bands * 2
+    if matched >= 2 {
+        48 + matched * 4
     } else {
-        matched_bands * 8
+        matched * 16
     }
 }
 pub fn encode_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
@@ -105,5 +108,6 @@ pub fn should_use_patch(base_len: usize, target_len: usize, delta: &[u8]) -> boo
     let max_ratio_pct = if ops > 64 { 35 } else if base_len > 128 * 1024 { 45 } else { 55 };
     delta.len() * 100 <= target_len * max_ratio_pct
 }
+
 
 
