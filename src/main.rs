@@ -534,14 +534,28 @@ fn find_merge_bases(repo: &Path, v1: u32, v2: u32) -> Vec<u32> {
     bases
 }
 
+fn read_epoch_descriptor(repo: &Path, ver: u32) -> io::Result<Vec<u8>> {
+    let (mut pr, mut pw) = io::pipe()?;
+    let repo_c = repo.to_path_buf();
+    let h = std::thread::spawn(move || -> io::Result<()> {
+        let mut bw = BufWriter::new(&mut pw);
+        let _ = stream_to_writer(&repo_c, ver, &mut bw);
+        Ok(())
+    });
+    let mut head = Vec::with_capacity(40);
+    (&mut pr).take(40).read_to_end(&mut head)?;
+    drop(pr);
+    let _ = h.join();
+    Ok(head)
+}
+
 fn spawn_epoch_tree_reader(
     repo: &Path,
     ver: u32,
     tmp_ws: &Path,
     tag: &str,
 ) -> io::Result<(std::io::PipeReader, std::thread::JoinHandle<io::Result<()>>)> {
-    let mut desc = Vec::new();
-    stream_to_writer(repo, ver, &mut desc)?;
+    let desc = read_epoch_descriptor(repo, ver)?;
     let (pipe_r, mut pipe_w) = io::pipe()?;
 
     if desc.len() == 40 && &desc[..8] == dag::DAG_MAGIC {
@@ -595,6 +609,7 @@ fn spawn_recursive_base_reader(
 
         let hm = std::thread::spawn(move || -> io::Result<()> {
             let mut bw = BufWriter::with_capacity(64 * 1024, &mut out_w);
+            // Передаём None (стандартные маркеры конфликтов), чтобы ни одна из сторон виртуальной базы не терялась молча
             match sub_opt {
                 Some((mut sub_r, sub_workers)) => {
                     merge::merge_streams_3way(
@@ -602,7 +617,7 @@ fn spawn_recursive_base_reader(
                         &mut acc_r,
                         &mut next_r,
                         "virtual_base",
-                        Some("ours"),
+                        None,
                         &mut bw,
                     )?;
                     bw.flush()?;
@@ -616,7 +631,7 @@ fn spawn_recursive_base_reader(
                         &mut acc_r,
                         &mut next_r,
                         "virtual_base",
-                        Some("ours"),
+                        None,
                         &mut bw,
                     )?;
                     bw.flush()?;
@@ -637,9 +652,8 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
     let bases = find_merge_bases(repo, ours_ver, theirs_ver);
     let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
 
-    let (mut d1, mut d2) = (Vec::new(), Vec::new());
-    stream_to_writer(repo, ours_ver, &mut d1)?;
-    stream_to_writer(repo, theirs_ver, &mut d2)?;
+    let d1 = read_epoch_descriptor(repo, ours_ver)?;
+    let d2 = read_epoch_descriptor(repo, theirs_ver)?;
     let is_dag = d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC;
 
     let ts = std::time::SystemTime::now()
@@ -952,6 +966,8 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
 
 
 
