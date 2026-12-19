@@ -550,22 +550,22 @@ fn materialize_tree_stream(repo: &Path, ver: u32, tmp_ws: &Path, tag: &str) -> i
     }
 }
 
-fn build_recursive_base(repo: &Path, bases: &[u32], tmp_ws: &Path) -> io::Result<Option<Vec<u8>>> {
+fn build_recursive_base(repo: &Path, bases: &[u32], tmp_ws: &Path, depth: usize) -> io::Result<Option<Vec<u8>>> {
     if bases.is_empty() {
         return Ok(None);
     }
-    let mut acc = materialize_tree_stream(repo, bases[0], tmp_ws, "base_0")?;
+    let mut acc = materialize_tree_stream(repo, bases[0], tmp_ws, &format!("b_{}_{}", depth, bases[0]))?;
     let mut cur_ep = bases[0];
-    for (i, &b_ver) in bases.iter().enumerate().skip(1) {
-        let next_s = materialize_tree_stream(repo, b_ver, tmp_ws, &format!("base_{}", i))?;
-        let sub_bases = find_merge_bases(repo, cur_ep, b_ver);
-        let sub_base_stream = if !sub_bases.is_empty() {
-            Some(materialize_tree_stream(repo, sub_bases[0], tmp_ws, &format!("subbase_{}", i))?)
+    for &b_ver in bases.iter().skip(1) {
+        let next_s = materialize_tree_stream(repo, b_ver, tmp_ws, &format!("b_{}_{}", depth, b_ver))?;
+        let sub_bases = if depth < 8 {
+            find_merge_bases(repo, cur_ep, b_ver)
         } else {
-            None
+            Vec::new()
         };
+        let sub_stream = build_recursive_base(repo, &sub_bases, tmp_ws, depth + 1)?;
         let mut merged_acc = Vec::new();
-        match sub_base_stream {
+        match sub_stream {
             Some(ref sb) => {
                 let mut b_slice = sb.as_slice();
                 merge::merge_streams_3way(
@@ -623,7 +623,7 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
             tree::stream_dir(&p_ours, &mut s_ours)?;
             tree::stream_dir(&p_theirs, &mut s_theirs)?;
 
-            let base_stream = build_recursive_base(repo, &bases, &tmp_ws)?;
+            let base_stream = build_recursive_base(repo, &bases, &tmp_ws, 0)?;
 
             let conflicts = match base_stream {
                 Some(ref sb) => {
@@ -664,7 +664,7 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
     }
 
     let res = (|| -> io::Result<usize> {
-        let base_stream = build_recursive_base(repo, &bases, &tmp_ws)?;
+        let base_stream = build_recursive_base(repo, &bases, &tmp_ws, 0)?;
         let mut s_merged = Vec::new();
         let conflicts = match base_stream {
             Some(ref sb) => {
@@ -930,6 +930,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
