@@ -196,3 +196,108 @@ fn test_object_federation_and_minhash_benchmark() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_wal_full_metadata_rollback_and_concurrency() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("wal_meta_conc");
+    let repo = ws.join(".smk");
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+    let f1 = ws.join("a.bin");
+    fs::write(&f1, vec![0x11u8; 32 * 1024]).unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&f1).status().unwrap().success());
+
+    let clean_pack = fs::metadata(repo.join("cas.pack")).unwrap().len();
+    let clean_idx = fs::read(repo.join("cas.idx")).unwrap();
+    let clean_refs = fs::read(repo.join("refs.tsv")).unwrap();
+    let clean_meta = fs::metadata(repo.join("meta.tsv")).unwrap().len();
+
+    // Имитируем аварию на полпути: в wal.log лежит снимок v1, а cas.pack, cas.idx, refs.tsv и v2.smask уже частично записаны
+    let mut wal = Vec::new();
+    wal.extend_from_slice(b"SMKWAL\x02\x00");
+    wal.extend_from_slice(&clean_pack.to_le_bytes());
+    wal.extend_from_slice(&clean_meta.to_le_bytes());
+    wal.extend_from_slice(&1u32.to_le_bytes());
+    wal.extend_from_slice(&(clean_idx.len() as u32).to_le_bytes());
+    wal.extend_from_slice(&clean_idx);
+    wal.extend_from_slice(&(clean_refs.len() as u32).to_le_bytes());
+    wal.extend_from_slice(&clean_refs);
+    fs::write(repo.join("wal.log"), &wal).unwrap();
+
+    // Портим cas.pack, cas.idx, refs.tsv и создаём незавершённую маску v2.smask
+    let mut p_file = fs::OpenOptions::new().append(true).open(repo.join("cas.pack")).unwrap();
+    use std::io::Write;
+    p_file.write_all(b"UNCOMMITTED_CHUNK_DATA").unwrap();
+    drop(p_file);
+    fs::write(repo.join("cas.idx"), vec![0xFFu8; clean_idx.len() + 44]).unwrap();
+    fs::write(repo.join("refs.tsv"), b"HEAD\tmain\nmain\t2\n").unwrap();
+    fs::write(repo.join("masks/v2.smask"), b"PARTIAL_MASK").unwrap();
+
+    // Любая команда должна полностью откатить cas.pack, cas.idx, refs.tsv и удалить v2.smask
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("log").status().unwrap().success());
+    assert_eq!(fs::metadata(repo.join("cas.pack")).unwrap().len(), clean_pack);
+    assert_eq!(fs::read(repo.join("cas.idx")).unwrap(), clean_idx);
+    assert_eq!(fs::read(repo.join("refs.tsv")).unwrap(), clean_refs);
+    assert!(!repo.join("masks/v2.smask").exists());
+
+    // Конкурентный доступ: 4 параллельных потока чтения (stream) одновременно с проверкой целостности
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let b = bin.to_string();
+        let r = repo.clone();
+        readers.push(std::thread::spawn(move || {
+            let out = Command::new(b).arg("--repo").arg(r).args(["stream", "1"]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout.len(), 32 * 1024);
+        }));
+    }
+    for h in readers {
+        h.join().unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn test_federation_resilience_offline_corrupt_and_idempotent_sync() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("fed_resilience");
+    let peer_ok = ws.join("peer_ok.smk");
+    let peer_bad = ws.join("peer_bad.smk");
+    let hub = ws.join("hub.smk");
+
+    for r in [&peer_ok, &peer_bad, &hub] {
+        assert!(Command::new(bin).arg("--repo").arg(r).arg("init").status().unwrap().success());
+    }
+
+    let f_ok = ws.join("good.bin");
+    fs::write(&f_ok, vec![0x42u8; 48 * 1024]).unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&peer_ok).arg("snap").arg(&f_ok).status().unwrap().success());
+
+    let f_bad = ws.join("bad.bin");
+    fs::write(&f_bad, vec![0x99u8; 48 * 1024]).unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&peer_bad).arg("snap").arg(&f_bad).status().unwrap().success());
+    // Специально портим байт внутри cas.pack у peer_bad
+    let mut bad_pack = fs::read(peer_bad.join("cas.pack")).unwrap();
+    bad_pack[10] ^= 0xFF;
+    fs::write(peer_bad.join("cas.pack"), &bad_pack).unwrap();
+
+    // Подключаем здоровый пир, повреждённый пир и один офлайн-пир
+    assert!(Command::new(bin).arg("--repo").arg(&hub).args(["federate", "add"]).arg(&peer_ok).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&hub).args(["federate", "add"]).arg(&peer_bad).status().unwrap().success());
+    fs::OpenOptions::new().append(true).open(hub.join("federation.tsv")).unwrap()
+        .write_all(format!("{}\n", ws.join("nonexistent_offline.smk").display()).as_bytes()).unwrap();
+
+    // 1. Первая синхронизация должна пережить офлайн-пир и битый пир, но забрать данные со здорового
+    assert!(Command::new(bin).arg("--repo").arg(&hub).args(["federate", "sync", "--verify"]).status().unwrap().success());
+    let masks_after_first = fs::read_dir(hub.join("masks")).unwrap().count();
+    assert_eq!(masks_after_first, 1);
+
+    // 2. Повторная синхронизация должна быть идемпотентной (не плодить дубликаты эпох)
+    assert!(Command::new(bin).arg("--repo").arg(&hub).args(["federate", "sync"]).status().unwrap().success());
+    let masks_after_second = fs::read_dir(hub.join("masks")).unwrap().count();
+    assert_eq!(masks_after_second, 1);
+
+    let _ = fs::remove_dir_all(&ws);
+}

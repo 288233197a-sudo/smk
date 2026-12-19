@@ -1,6 +1,6 @@
 use crate::smask::{CasEntry, Smask};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,30 @@ pub fn load_peers(repo: &Path) -> Vec<PathBuf> {
     } else {
         Vec::new()
     }
+}
+
+fn load_fed_state(repo: &Path) -> HashMap<(String, u32), u32> {
+    let mut map = HashMap::new();
+    if let Ok(raw) = fs::read_to_string(repo.join("federation_state.tsv")) {
+        for line in raw.lines() {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() == 3 {
+                if let (Ok(rv), Ok(lv)) = (p[1].parse::<u32>(), p[2].parse::<u32>()) {
+                    map.insert((p[0].to_string(), rv), lv);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_fed_state(repo: &Path, state: &HashMap<(String, u32), u32>) -> io::Result<()> {
+    let mut lines: Vec<String> = state
+        .iter()
+        .map(|((peer, rv), lv)| format!("{}\t{}\t{}\n", peer, rv, lv))
+        .collect();
+    lines.sort();
+    crate::tx::atomic_write(&repo.join("federation_state.tsv"), lines.concat().as_bytes())
 }
 
 pub fn add_peer(repo: &Path, peer_repo: &Path) -> io::Result<()> {
@@ -52,7 +76,6 @@ pub fn list_peers(repo: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Прозрачный поиск и верификация чанка по SHA-256 среди всех подключённых узлов федерации
 pub fn fetch_federated_chunk(repo: &Path, hash: &[u8; 32]) -> io::Result<Vec<u8>> {
     for peer in load_peers(repo) {
         if let Ok(idx) = crate::load_index(&peer) {
@@ -70,75 +93,123 @@ pub fn fetch_federated_chunk(repo: &Path, hash: &[u8; 32]) -> io::Result<Vec<u8>
     Err(io::Error::new(io::ErrorKind::NotFound, "Object missing in local CAS and all federation peers"))
 }
 
-// Репликация недостающих объектов и проверка целостности по всей федерации
 pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
     let tx = crate::tx::TxGuard::begin(repo)?;
     let peers = load_peers(repo);
     let mut local_idx = crate::load_index(repo)?;
+    let mut fed_state = load_fed_state(repo);
+    let mut refs = crate::refs::Refs::load(repo)?;
+
     let mut pack = BufWriter::new(OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?);
     let mut pack_offset = fs::metadata(repo.join("cas.pack"))?.len();
 
     let mut replicated_chunks = 0usize;
     let mut replicated_bytes = 0u64;
     let mut verified_objects = 0usize;
+    let mut skipped_offline = 0usize;
+    let mut skipped_corrupt = 0usize;
 
     let local_versions: HashSet<u32> = crate::get_versions(repo)?.into_iter().collect();
     let mut next_ver = local_versions.iter().copied().max().unwrap_or(0) + 1;
 
-    for peer in &peers {
+    for (peer_idx_num, peer) in peers.iter().enumerate() {
         if !peer.join("cas.pack").exists() {
+            skipped_offline += 1;
+            eprintln!("[smk] warning: federation peer offline, skipping -> {}", peer.display());
             continue;
         }
-        let peer_idx = crate::load_index(peer)?;
-        let peer_mmap = match crate::map_pack(peer)? {
-            Some(m) => m,
-            None => continue,
+        let peer_idx = match crate::load_index(peer) {
+            Ok(i) => i,
+            Err(_) => {
+                skipped_offline += 1;
+                continue;
+            }
+        };
+        let peer_mmap = match crate::map_pack(peer) {
+            Ok(Some(m)) => m,
+            _ => continue,
         };
 
-        // 1. Реплицируем недостающие CAS-объекты (чанки, FileNode, TreeNode)
+        let mut peer_has_corrupt = false;
         for (h, entry) in &peer_idx {
             if !local_idx.contains_key(h) {
-                let slice = crate::slice_entry(&peer_mmap, *entry)?;
-                if Sha256::digest(slice).as_slice() != h {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Integrity error on federated peer object"));
+                match crate::slice_entry(&peer_mmap, *entry) {
+                    Ok(slice) if Sha256::digest(slice).as_slice() == h => {
+                        pack.write_all(slice)?;
+                        local_idx.insert(*h, CasEntry { offset: pack_offset, len: entry.len });
+                        pack_offset += entry.len as u64;
+                        replicated_chunks += 1;
+                        replicated_bytes += entry.len as u64;
+                    }
+                    _ => {
+                        skipped_corrupt += 1;
+                        peer_has_corrupt = true;
+                        eprintln!("[smk] warning: corrupted object skipped on peer {}", peer.display());
+                    }
                 }
-                pack.write_all(slice)?;
-                local_idx.insert(*h, CasEntry { offset: pack_offset, len: entry.len });
-                pack_offset += entry.len as u64;
-                replicated_chunks += 1;
-                replicated_bytes += entry.len as u64;
             } else if verify {
-                let slice = crate::slice_entry(&peer_mmap, *entry)?;
-                if Sha256::digest(slice).as_slice() != h {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Peer integrity audit failed"));
+                match crate::slice_entry(&peer_mmap, *entry) {
+                    Ok(slice) if Sha256::digest(slice).as_slice() == h => {
+                        verified_objects += 1;
+                    }
+                    _ => {
+                        skipped_corrupt += 1;
+                        peer_has_corrupt = true;
+                    }
                 }
-                verified_objects += 1;
             }
         }
 
-        // 2. Реплицируем манифесты эпох с перепривязкой локальных смещений
-        for pv in crate::get_versions(peer)? {
-            let mut smask = Smask::from_file(&crate::mask_path(peer, pv))?;
-            for (h, e) in &mut smask.dict {
-                if let Some(&loc_e) = local_idx.get(h) {
-                    *e = loc_e;
+        if peer_has_corrupt {
+            continue;
+        }
+
+        let peer_key = peer.to_string_lossy().into_owned();
+        if let Ok(p_vers) = crate::get_versions(peer) {
+            for pv in p_vers {
+                // Idempotent sync: skip already replicated remote epochs
+                if fed_state.contains_key(&(peer_key.clone(), pv)) {
+                    continue;
+                }
+                if let Ok(mut smask) = Smask::from_file(&crate::mask_path(peer, pv)) {
+                    // Ensure all required dictionary objects exist locally
+                    if smask.dict.iter().any(|(h, _)| !local_idx.contains_key(h)) {
+                        skipped_corrupt += 1;
+                        continue;
+                    }
+                    for (h, e) in &mut smask.dict {
+                        if let Some(&loc_e) = local_idx.get(h) {
+                            *e = loc_e;
+                        }
+                    }
+                    let assigned_ver = next_ver;
+                    next_ver += 1;
+                    smask.epoch_id = assigned_ver;
+                    crate::tx::atomic_write(&crate::mask_path(repo, assigned_ver), &smask.to_bytes())?;
+                    crate::refs::append_meta(
+                        repo,
+                        assigned_ver,
+                        "federation",
+                        &format!("replicated from peer#{} v{}", peer_idx_num + 1, pv),
+                    )?;
+                    fed_state.insert((peer_key.clone(), pv), assigned_ver);
+                    // Namespace remote branch to avoid branch name collisions
+                    refs.branches.insert(format!("fed/peer{}/main", peer_idx_num + 1), assigned_ver);
                 }
             }
-            smask.epoch_id = next_ver;
-            crate::tx::atomic_write(&crate::mask_path(repo, next_ver), &smask.to_bytes())?;
-            crate::refs::append_meta(repo, next_ver, "federation", &format!("replicated from {} v{}", peer.display(), pv))?;
-            next_ver += 1;
         }
     }
 
     pack.flush()?;
     drop(pack);
     crate::save_index(repo, &local_idx)?;
+    save_fed_state(repo, &fed_state)?;
+    refs.save(repo)?;
     tx.commit()?;
 
     eprintln!(
-        "[smk] federation sync complete | replicated {} objects ({} B) | verified {} existing",
-        replicated_chunks, replicated_bytes, verified_objects
+        "[smk] federation sync complete | replicated {} objects ({} B) | verified {} | offline peers: {} | corrupt skipped: {}",
+        replicated_chunks, replicated_bytes, verified_objects, skipped_offline, skipped_corrupt
     );
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "smk-vcs"
-version = "26.4.2"
+version = "26.4.3"
 edition = "2021"
 description = "Zero-copy streaming content-addressable version control without working trees"
 license = "MIT OR Apache-2.0"
@@ -23,4 +23,5 @@ memmap2 = "0.9"
 [[bin]]
 name = "smk"
 path = "src/main.rs"
+
 

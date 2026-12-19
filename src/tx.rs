@@ -3,6 +3,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const WAL_MAGIC: &[u8; 8] = b"SMKWAL\x02\x00";
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -39,7 +41,7 @@ pub struct RepoLock {
 impl RepoLock {
     pub fn acquire(repo: &Path) -> io::Result<Self> {
         let lock_path = repo.join("repo.lock");
-        for attempt in 0..40 {
+        for attempt in 0..60 {
             match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
                 Ok(mut f) => {
                     let _ = write!(f, "{}:{}", std::process::id(), now_secs());
@@ -60,7 +62,7 @@ impl RepoLock {
                             }
                         }
                     }
-                    if attempt == 39 {
+                    if attempt == 59 {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
                             "Repository is locked by an active smk process (repo.lock)",
@@ -91,13 +93,30 @@ impl<'a> TxGuard<'a> {
     pub fn begin(repo: &'a Path) -> io::Result<Self> {
         let lock = RepoLock::acquire(repo)?;
         recover_if_dirty(repo)?;
+
         let pack_len = fs::metadata(repo.join("cas.pack")).map(|m| m.len()).unwrap_or(0);
+        let meta_len = fs::metadata(repo.join("meta.tsv")).map(|m| m.len()).unwrap_or(0);
+        let max_ver = crate::get_versions(repo).unwrap_or_default().into_iter().max().unwrap_or(0);
+        let idx_bytes = fs::read(repo.join("cas.idx")).unwrap_or_default();
+        let refs_bytes = fs::read(repo.join("refs.tsv")).unwrap_or_default();
+
+        let mut wal_buf = Vec::with_capacity(8 + 8 + 8 + 4 + 4 + idx_bytes.len() + 4 + refs_bytes.len());
+        wal_buf.extend_from_slice(WAL_MAGIC);
+        wal_buf.extend_from_slice(&pack_len.to_le_bytes());
+        wal_buf.extend_from_slice(&meta_len.to_le_bytes());
+        wal_buf.extend_from_slice(&max_ver.to_le_bytes());
+        wal_buf.extend_from_slice(&(idx_bytes.len() as u32).to_le_bytes());
+        wal_buf.extend_from_slice(&idx_bytes);
+        wal_buf.extend_from_slice(&(refs_bytes.len() as u32).to_le_bytes());
+        wal_buf.extend_from_slice(&refs_bytes);
+
         let wal_tmp = repo.join("wal.log.tmp");
         let mut f = File::create(&wal_tmp)?;
-        f.write_all(&pack_len.to_le_bytes())?;
+        f.write_all(&wal_buf)?;
         f.sync_all()?;
         drop(f);
         atomic_replace(&wal_tmp, &repo.join("wal.log"))?;
+
         Ok(Self { repo, committed: false, _lock: lock })
     }
 
@@ -167,7 +186,54 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
         return Ok(());
     }
     let bytes = fs::read(&wal_path)?;
-    if bytes.len() == 8 {
+
+    if bytes.len() >= 32 && &bytes[0..8] == WAL_MAGIC {
+        let safe_pack_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let safe_meta_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let safe_max_ver = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let idx_len = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+
+        if 32 + idx_len + 4 <= bytes.len() {
+            let idx_slice = &bytes[32..32 + idx_len];
+            let refs_len = u32::from_le_bytes(bytes[32 + idx_len..36 + idx_len].try_into().unwrap()) as usize;
+            if 36 + idx_len + refs_len <= bytes.len() {
+                let refs_slice = &bytes[36 + idx_len..36 + idx_len + refs_len];
+
+                // 1. Rollback cas.pack trailing bytes
+                let pack_path = repo.join("cas.pack");
+                if pack_path.exists() && fs::metadata(&pack_path)?.len() > safe_pack_len {
+                    let f = OpenOptions::new().write(true).open(&pack_path)?;
+                    f.set_len(safe_pack_len)?;
+                    f.sync_all()?;
+                }
+
+                // 2. Rollback meta.tsv trailing lines
+                let meta_path = repo.join("meta.tsv");
+                if meta_path.exists() && fs::metadata(&meta_path)?.len() > safe_meta_len {
+                    let f = OpenOptions::new().write(true).open(&meta_path)?;
+                    f.set_len(safe_meta_len)?;
+                    f.sync_all()?;
+                }
+
+                // 3. Remove uncommitted .smask manifests newer than safe_max_ver
+                if let Ok(vers) = crate::get_versions(repo) {
+                    for v in vers {
+                        if v > safe_max_ver {
+                            let _ = fs::remove_file(crate::mask_path(repo, v));
+                        }
+                    }
+                }
+
+                // 4. Atomically restore cas.idx and refs.tsv snapshots
+                atomic_write(&repo.join("cas.idx"), idx_slice)?;
+                if !refs_slice.is_empty() {
+                    atomic_write(&repo.join("refs.tsv"), refs_slice)?;
+                }
+                eprintln!("[smk] WAL recovery: rolled back uncommitted transaction to v{}", safe_max_ver);
+            }
+        }
+    } else if bytes.len() == 8 {
+        // Legacy v1 WAL fallback
         let safe_len = u64::from_le_bytes(bytes.try_into().unwrap());
         let pack_path = repo.join("cas.pack");
         if pack_path.exists() {
@@ -176,13 +242,10 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
                 let f = OpenOptions::new().write(true).open(&pack_path)?;
                 f.set_len(safe_len)?;
                 f.sync_all()?;
-                eprintln!(
-                    "[smk] WAL recovery: truncated {} uncommitted trailing bytes from cas.pack",
-                    cur_len - safe_len
-                );
             }
         }
     }
+
     if let Ok(entries) = fs::read_dir(repo) {
         for e in entries.flatten() {
             if e.file_name().to_string_lossy().ends_with(".tmp") {
