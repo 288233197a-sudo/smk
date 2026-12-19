@@ -479,12 +479,57 @@ pub fn cmd_checkout(repo: &Path, rev: &str, version: u32, output: &Path) -> io::
     Ok(())
 }
 
+fn collect_ancestors(repo: &Path, start: u32, merge_parents: &HashMap<u32, u32>) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut q = std::collections::VecDeque::new();
+    if start > 0 {
+        q.push_back(start);
+    }
+    while let Some(v) = q.pop_front() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Ok(sm) = Smask::from_file(&mask_path(repo, v)) {
+            if sm.base_epoch_id > 0 {
+                q.push_back(sm.base_epoch_id);
+            }
+        }
+        if let Some(&p2) = merge_parents.get(&v) {
+            if p2 > 0 {
+                q.push_back(p2);
+            }
+        }
+    }
+    seen
+}
+
 fn find_common_ancestor(repo: &Path, v1: u32, v2: u32) -> Option<u32> {
-let mut seen = HashSet::new();
-let mut cur = v1;
-while cur > 0 {
-seen.insert(cur);
-cur = Smask::from_file(&mask_path(repo, cur)).map(|m| m.base_epoch_id).unwrap_or(0);
+    let merge_parents = refs::load_merge_parents(repo);
+    let ancestors_v1 = collect_ancestors(repo, v1, &merge_parents);
+    let mut visited = HashSet::new();
+    let mut q = std::collections::VecDeque::new();
+    if v2 > 0 {
+        q.push_back(v2);
+    }
+    while let Some(v) = q.pop_front() {
+        if !visited.insert(v) {
+            continue;
+        }
+        if ancestors_v1.contains(&v) {
+            return Some(v);
+        }
+        if let Ok(sm) = Smask::from_file(&mask_path(repo, v)) {
+            if sm.base_epoch_id > 0 {
+                q.push_back(sm.base_epoch_id);
+            }
+        }
+        if let Some(&p2) = merge_parents.get(&v) {
+            if p2 > 0 {
+                q.push_back(p2);
+            }
+        }
+    }
+    None
 }
 let mut cur2 = v2;
 while cur2 > 0 {
@@ -828,6 +873,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
