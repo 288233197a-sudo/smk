@@ -27,10 +27,9 @@ New-Item -Path $ws -ItemType Directory | Out-Null
 
 try {
     Write-Host "========================================================================="
-    Write-Host "  SMK vs GIT BENCHMARK (50 MB Binary + 2,000 Files)"
+    Write-Host "  SMK vs GIT FAIR BENCHMARK (Repo-Only vs With-Worktree, Time, Peak RAM)"
     Write-Host "========================================================================="
 
-    # [1] 50 MB Binary + 16-byte Prefix Insertion
     $file50 = Join-Path $ws "model_50mb.bin"
     $rng = [System.Random]::new(101)
     $buf50 = New-Object byte[] (50 * 1024 * 1024)
@@ -53,7 +52,8 @@ try {
     $mGit1_v2 = Run-Measured "git" @("add", "model_50mb.bin") $g1
     $mGit1_c2 = Run-Measured "git" @("commit", "-q", "-m", "v2") $g1
     $mGit1_diff = Run-Measured "git" @("diff", "--stat", "HEAD~1", "HEAD") $g1
-    $gitTotalDisk1 = (Get-ChildItem $g1 -Recurse -Force -File | Measure-Object Length -Sum).Sum
+    $gitRepoOnly1 = (Get-ChildItem (Join-Path $g1 ".git") -Recurse -Force -File | Measure-Object Length -Sum).Sum
+    $gitWithWt1 = (Get-ChildItem $g1 -Recurse -Force -File | Measure-Object Length -Sum).Sum
 
     $s1 = Join-Path $ws "smk_50"
     New-Item -Path $s1 -ItemType Directory | Out-Null
@@ -62,13 +62,13 @@ try {
     [System.IO.File]::WriteAllBytes($file50, $shifted50)
     $mSmk1_v2 = Run-Measured "smk" @("--repo", (Join-Path $s1 ".smk"), "snap", $file50, "-m", "v2") $s1
     $mSmk1_diff = Run-Measured "smk" @("--repo", (Join-Path $s1 ".smk"), "diff", "1", "2") $s1
-    $smkSize1 = (Get-ChildItem (Join-Path $s1 ".smk") -Recurse -File | Measure-Object Length -Sum).Sum
+    $smkRepoOnly1 = (Get-ChildItem (Join-Path $s1 ".smk") -Recurse -File | Measure-Object Length -Sum).Sum
+    $smkWithWt1 = $smkRepoOnly1 + (Get-Item $file50).Length
 
     Write-Host "`n[1] 50 MB Binary + 16-byte Prefix Insertion:"
-    Write-Host ("  Git : total_disk={0:N2} MB | v2_snap={1:N0} ms (Peak RAM: {2} MB) | diff={3:N0} ms" -f ($gitTotalDisk1/1MB), ($mGit1_v2.Ms + $mGit1_c2.Ms), ([Math]::Max($mGit1_v2.PeakMB, $mGit1_c2.PeakMB)), $mGit1_diff.Ms)
-    Write-Host ("  SMK : total_disk={0:N2} MB | v2_snap={1:N0} ms (Peak RAM: {2} MB) | diff={3:N0} ms" -f ($smkSize1/1MB), $mSmk1_v2.Ms, $mSmk1_v2.PeakMB, $mSmk1_diff.Ms)
+    Write-Host ("  Git : repo_only={0:N2} MB | with_worktree={1:N2} MB | v2_snap={2:N0} ms (Peak RAM: {3} MB) | diff={4:N0} ms" -f ($gitRepoOnly1/1MB), ($gitWithWt1/1MB), ($mGit1_v2.Ms + $mGit1_c2.Ms), ([Math]::Max($mGit1_v2.PeakMB, $mGit1_c2.PeakMB)), $mGit1_diff.Ms)
+    Write-Host ("  SMK : repo_only={0:N2} MB | with_worktree={1:N2} MB | v2_snap={2:N0} ms (Peak RAM: {3} MB) | diff={4:N0} ms" -f ($smkRepoOnly1/1MB), ($smkWithWt1/1MB), $mSmk1_v2.Ms, $mSmk1_v2.PeakMB, $mSmk1_diff.Ms)
 
-    # [2] Directory Tree: 2,000 Files (10 modified in v2)
     $fileCount = 2000
     $modCount = 10
     $treeDir = Join-Path $ws "dataset_2000"
@@ -104,15 +104,18 @@ try {
     $mGt2_a = Run-Measured "git" @("add", ".") $gTree
     $mGt2_c = Run-Measured "git" @("commit", "-q", "-m", "v2") $gTree
     $mGt_diff = Run-Measured "git" @("diff", "--stat", "HEAD~1", "HEAD") $gTree
-    $gtDisk = (Get-ChildItem $gTree -Recurse -Force -File | Measure-Object Length -Sum).Sum
+    $gitRepoOnly2 = (Get-ChildItem (Join-Path $gTree ".git") -Recurse -Force -File | Measure-Object Length -Sum).Sum
+    $gitWithWt2 = (Get-ChildItem $gTree -Recurse -Force -File | Measure-Object Length -Sum).Sum
 
     $mSt2 = Run-Measured "smk" @("--repo", (Join-Path $sTree ".smk"), "snap", $treeDir, "-m", "v2") $sTree
     $mSt_diff = Run-Measured "smk" @("--repo", (Join-Path $sTree ".smk"), "diff", "1", "2") $sTree
-    $stDisk = (Get-ChildItem (Join-Path $sTree ".smk") -Recurse -File | Measure-Object Length -Sum).Sum
+    $smkRepoOnly2 = (Get-ChildItem (Join-Path $sTree ".smk") -Recurse -File | Measure-Object Length -Sum).Sum
+    $wtSize2 = (Get-ChildItem $treeDir -Recurse -File | Measure-Object Length -Sum).Sum
+    $smkWithWt2 = $smkRepoOnly2 + $wtSize2
 
     Write-Host "`n[2] Directory Tree ($fileCount Files, $modCount modified in v2):"
-    Write-Host ("  Git : total_disk={0:N2} MB | v1_snap={1:N0} ms | v2_snap={2:N0} ms (Peak RAM: {3} MB) | diff={4:N0} ms" -f ($gtDisk/1MB), ($mGt1_a.Ms+$mGt1_c.Ms), ($mGt2_a.Ms+$mGt2_c.Ms), ([Math]::Max($mGt2_a.PeakMB,$mGt2_c.PeakMB)), $mGt_diff.Ms)
-    Write-Host ("  SMK : total_disk={0:N2} MB | v1_snap={1:N0} ms | v2_snap={2:N0} ms (Peak RAM: {3} MB) | diff={4:N0} ms" -f ($stDisk/1MB), $mSt1.Ms, $mSt2.Ms, $mSt2.PeakMB, $mSt_diff.Ms)
+    Write-Host ("  Git : repo_only={0:N2} MB | with_worktree={1:N2} MB | v1_snap={2:N0} ms | v2_snap={3:N0} ms (Peak RAM: {4} MB) | diff={5:N0} ms" -f ($gitRepoOnly2/1MB), ($gitWithWt2/1MB), ($mGt1_a.Ms+$mGt1_c.Ms), ($mGt2_a.Ms+$mGt2_c.Ms), ([Math]::Max($mGt2_a.PeakMB,$mGt2_c.PeakMB)), $mGt_diff.Ms)
+    Write-Host ("  SMK : repo_only={0:N2} MB | with_worktree={1:N2} MB | v1_snap={2:N0} ms | v2_snap={3:N0} ms (Peak RAM: {4} MB) | diff={5:N0} ms" -f ($smkRepoOnly2/1MB), ($smkWithWt2/1MB), $mSt1.Ms, $mSt2.Ms, $mSt2.PeakMB, $mSt_diff.Ms)
     Write-Host "========================================================================="
 } finally {
     Remove-Item -Recurse -Force $ws -ErrorAction SilentlyContinue

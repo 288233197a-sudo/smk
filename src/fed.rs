@@ -1,5 +1,4 @@
 use crate::smask::{CasEntry, Smask};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -81,10 +80,8 @@ pub fn fetch_federated_chunk(repo: &Path, hash: &[u8; 32]) -> io::Result<Vec<u8>
         if let Ok(idx) = crate::load_index(&peer) {
             if let Some(&entry) = idx.get(hash) {
                 if let Ok(Some(mmap)) = crate::map_pack(&peer) {
-                    if let Ok(slice) = crate::slice_entry(&mmap, entry) {
-                        if Sha256::digest(slice).as_slice() == hash {
-                            return Ok(slice.to_vec());
-                        }
+                    if let Ok(decoded) = crate::read_cas_verified(&mmap, entry, hash) {
+                        return Ok(decoded);
                     }
                 }
             }
@@ -133,12 +130,15 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
         let mut peer_has_corrupt = false;
         for (h, entry) in &peer_idx {
             if !local_idx.contains_key(h) {
-                match crate::slice_entry(&peer_mmap, *entry) {
-                    Ok(slice) if Sha256::digest(slice).as_slice() == h => {
-                        pack.write_all(slice)?;
+                match crate::read_cas_verified(&peer_mmap, *entry, h) {
+                    Ok(decoded) => {
+                        let raw_disk = crate::slice_entry(&peer_mmap, *entry)?;
+                        let disk_len = (entry.len & !crate::COMPRESSED_FLAG) as u64;
+                        pack.write_all(raw_disk)?;
                         local_idx.insert(*h, CasEntry { offset: pack_offset, len: entry.len });
-                        pack_offset += entry.len as u64;
+                        pack_offset += disk_len;
                         replicated_chunks += 1;
+                        let _ = decoded;
                         replicated_bytes += entry.len as u64;
                     }
                     _ => {
@@ -148,8 +148,8 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
                     }
                 }
             } else if verify {
-                match crate::slice_entry(&peer_mmap, *entry) {
-                    Ok(slice) if Sha256::digest(slice).as_slice() == h => {
+                match crate::read_cas_verified(&peer_mmap, *entry, h) {
+                    Ok(_) => {
                         verified_objects += 1;
                     }
                     _ => {
@@ -213,4 +213,7 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
     );
     Ok(())
 }
+
+
+
 

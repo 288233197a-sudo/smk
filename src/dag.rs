@@ -25,44 +25,148 @@ pub enum DagChunkRef {
     Patch { base_hash: [u8; 32], orig_len: u32, delta: Vec<u8> },
 }
 
-struct DagBuildCtx<'a, W: Write> {
-    index: &'a mut HashMap<[u8; 32], CasEntry>,
-    pack_offset: &'a mut u64,
-    pack_writer: &'a mut W,
-    dict_map: &'a mut HashMap<[u8; 32], u32>,
-    dict_list: &'a mut Vec<([u8; 32], CasEntry)>,
-    existing_mmap: Option<&'a Mmap>,
-    base_candidates: &'a [([u8; 32], CasEntry, u64)],
-    lsh_buckets: &'a [HashMap<u16, Vec<usize>>; 4],
-    new_b: u64,
-    dedup_b: u64,
-    patch_cnt: usize,
-    patch_b: u64,
-}
+use std::io::Read;
 
 fn read_exact_s<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> io::Result<&'a [u8]> {
-    let end = pos.checked_add(len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Overflow in DAG node"))?;
-    if end > buf.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated DAG node"));
+    if *pos + len > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected EOF in DAG node"));
     }
-    let s = &buf[*pos..end];
-    *pos = end;
-    Ok(s)
+    let out = &buf[*pos..*pos + len];
+    *pos += len;
+    Ok(out)
 }
 
 fn read_u16_s(buf: &[u8], pos: &mut usize) -> io::Result<u16> {
-    Ok(u16::from_le_bytes(read_exact_s(buf, pos, 2)?.try_into().unwrap()))
+    let b = read_exact_s(buf, pos, 2)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn read_u32_s(buf: &[u8], pos: &mut usize) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(read_exact_s(buf, pos, 4)?.try_into().unwrap()))
+    let b = read_exact_s(buf, pos, 4)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn read_u64_s(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(read_exact_s(buf, pos, 8)?.try_into().unwrap()))
+    let b = read_exact_s(buf, pos, 8)?;
+    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+struct LazyLsh {
+    repo: std::path::PathBuf,
+    base_id: u32,
+    loaded: bool,
+    pack_reader: Option<File>,
+    scratch: Vec<u8>,
+    candidates: Vec<([u8; 32], CasEntry, u64)>,
+    buckets: [HashMap<u16, Vec<usize>>; 4],
 }
 
-fn register_existing_ref<W: Write>(ctx: &mut DagBuildCtx<'_, W>, hash: [u8; 32], entry: CasEntry) {
+impl LazyLsh {
+    fn new(repo: &Path, base_id: u32) -> Self {
+        Self {
+            repo: repo.to_path_buf(),
+            base_id,
+            loaded: false,
+            pack_reader: None,
+            scratch: Vec::new(),
+            candidates: Vec::new(),
+            buckets: std::array::from_fn(|_| HashMap::new()),
+        }
+    }
+
+    fn ensure_loaded(&mut self) -> io::Result<()> {
+        if self.loaded {
+            return Ok(());
+        }
+        self.loaded = true;
+        if self.base_id == 0 || !crate::mask_path(&self.repo, self.base_id).exists() || !self.repo.join("cas.pack").exists() {
+            return Ok(());
+        }
+        let base_m = Smask::from_file(&crate::mask_path(&self.repo, self.base_id))?;
+        let mut pr = File::open(self.repo.join("cas.pack"))?;
+        for (h, entry) in base_m.dict {
+            let disk_len = (entry.len & !crate::COMPRESSED_FLAG) as usize;
+            if disk_len >= 512 {
+                self.scratch.resize(disk_len, 0);
+                use std::io::Seek;
+                pr.seek(std::io::SeekFrom::Start(entry.offset))?;
+                pr.read_exact(&mut self.scratch)?;
+                let dec = crate::decode_cas_bytes(&self.scratch, (entry.len & crate::COMPRESSED_FLAG) != 0)?;
+                if dec.len() >= 512 {
+                    let sk = similarity_sketch(&dec);
+                    let idx = self.candidates.len();
+                    self.candidates.push((h, entry, sk));
+                    for band in 0..4 {
+                        let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
+                        self.buckets[band].entry(key).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        self.pack_reader = Some(pr);
+        Ok(())
+    }
+
+    fn find_patch(&mut self, chunk: &[u8]) -> io::Result<Option<([u8; 32], CasEntry, Vec<u8>)>> {
+        if chunk.len() < 512 {
+            return Ok(None);
+        }
+        self.ensure_loaded()?;
+        if self.candidates.is_empty() {
+            return Ok(None);
+        }
+        let pr = match self.pack_reader.as_mut() {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let sk = similarity_sketch(chunk);
+        let mut seen = HashSet::new();
+        let mut cands: Vec<(u32, usize)> = Vec::new();
+        for band in 0..4 {
+            let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
+            if let Some(bucket) = self.buckets[band].get(&key) {
+for &idx in bucket.iter().take(16) {
+if seen.insert(idx) {
+let sc = similarity_score(sk, self.candidates[idx].2);
+if sc >= 48 {
+cands.push((sc, idx));
+}
+}
+}
+}
+}
+cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+let mut best_patch: Option<([u8; 32], CasEntry, Vec<u8>)> = None;
+for (_, idx) in cands.into_iter().take(3) {
+let (b_hash, b_entry, _) = self.candidates[idx];
+let disk_len = (b_entry.len & !crate::COMPRESSED_FLAG) as usize;
+self.scratch.resize(disk_len, 0);
+use std::io::Seek;
+if pr.seek(std::io::SeekFrom::Start(b_entry.offset)).is_ok() && pr.read_exact(&mut self.scratch).is_ok() {
+if let Ok(b_dec) = crate::decode_cas_bytes(&self.scratch, (b_entry.len & crate::COMPRESSED_FLAG) != 0) {
+let delta = encode_delta(&b_dec, chunk);
+if should_use_patch(b_dec.len(), chunk.len(), &delta) {
+if best_patch.as_ref().map_or(true, |(_, _, d)| delta.len() < d.len()) {
+best_patch = Some((b_hash, b_entry, delta));
+}
+}
+}
+}
+}
+Ok(best_patch)
+}
+}
+struct DagBuildCtx<'a, W: Write> {
+index: &'a mut HashMap<[u8; 32], CasEntry>,
+pack_offset: &'a mut u64,
+pack_writer: &'a mut BufWriter<W>,
+dict_map: &'a mut HashMap<[u8; 32], u32>,
+dict_list: &'a mut Vec<([u8; 32], CasEntry)>,
+lsh: &'a mut LazyLsh,
+new_b: u64,
+dedup_b: u64,
+patch_cnt: usize,
+patch_b: u64,
+}fn register_existing_ref<W: Write>(ctx: &mut DagBuildCtx<'_, W>, hash: [u8; 32], entry: CasEntry) {
     ctx.dict_map.entry(hash).or_insert_with(|| {
         let idx = ctx.dict_list.len() as u32;
         ctx.dict_list.push((hash, entry));
@@ -119,38 +223,8 @@ fn build_file_node<W: Write>(ctx: &mut DagBuildCtx<'_, W>, path: &Path) -> io::R
             continue;
         }
 
-        // LSH search for similar base chunk to emit inline PATCH inside FileNode
-        let mut best_patch: Option<([u8; 32], CasEntry, Vec<u8>)> = None;
-        if let Some(mmap) = ctx.existing_mmap {
-            let sk = similarity_sketch(&chunk);
-            let mut seen = HashSet::new();
-            let mut cands: Vec<(u32, usize)> = Vec::new();
-            for band in 0..4 {
-                let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
-                if let Some(bucket) = ctx.lsh_buckets[band].get(&key) {
-                    for &idx in bucket.iter().take(16) {
-                        if seen.insert(idx) {
-                            let sc = similarity_score(sk, ctx.base_candidates[idx].2);
-                            if sc >= 48 {
-                                cands.push((sc, idx));
-                            }
-                        }
-                    }
-                }
-            }
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (_, idx) in cands.into_iter().take(3) {
-                let (b_hash, b_entry, _) = &ctx.base_candidates[idx];
-                let b_slice = crate::slice_entry(mmap, *b_entry)?;
-                let delta = encode_delta(b_slice, &chunk);
-                if should_use_patch(b_slice.len(), chunk.len(), &delta) {
-                    if best_patch.as_ref().map_or(true, |(_, _, d)| delta.len() < d.len()) {
-                        best_patch = Some((*b_hash, *b_entry, delta));
-                    }
-                }
-            }
-        }
-
+        // Lazy LSH search for similar base chunk
+        let best_patch = ctx.lsh.find_patch(&chunk)?;
         if let Some((b_hash, b_entry, delta)) = best_patch {
             ctx.patch_cnt += 1;
             ctx.patch_b += delta.len() as u64;
@@ -339,28 +413,24 @@ pub fn ingest_dir_dag_with_parent(repo: &Path, root_dir: &Path, base: Option<u32
     let epoch_id = versions.last().copied().unwrap_or(0) + 1;
     let base_id = base.unwrap_or_else(|| r.branches.get(&r.head).copied().unwrap_or(0));
 
-    let base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
-    let lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = std::array::from_fn(|_| HashMap::new());
-    let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
-    let mut pack_offset = pack_file.metadata()?.len();
-    let mut pack_writer = BufWriter::with_capacity(64 * 1024, pack_file);
-    let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
-    let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
-    let mut ctx = DagBuildCtx {
-        index: &mut index,
-        pack_offset: &mut pack_offset,
-        pack_writer: &mut pack_writer,
-        dict_map: &mut dict_map,
-        dict_list: &mut dict_list,
-        existing_mmap: None,
-        base_candidates: &base_candidates,
-       lsh_buckets: &lsh_buckets,
+    let mut lazy_lsh = LazyLsh::new(repo, base_id);
+let pack_file = OpenOptions::new().create(true).append(true).open(repo.join("cas.pack"))?;
+let mut pack_offset = pack_file.metadata()?.len();
+let mut pack_writer = BufWriter::with_capacity(64 * 1024, pack_file);
+let mut dict_map: HashMap<[u8; 32], u32> = HashMap::new();
+let mut dict_list: Vec<([u8; 32], CasEntry)> = Vec::new();
+let mut ctx = DagBuildCtx {
+index: &mut index,
+pack_offset: &mut pack_offset,
+pack_writer: &mut pack_writer,
+dict_map: &mut dict_map,
+dict_list: &mut dict_list,
+lsh: &mut lazy_lsh,
 new_b: 0,
 dedup_b: 0,
 patch_cnt: 0,
 patch_b: 0,
-};
-let mut stat_cache = load_stat_cache(repo);
+};let mut stat_cache = load_stat_cache(repo);
 let (root_hash, logical_size) = build_tree_node(&mut ctx, root_dir, root_dir, &mut stat_cache)?;
 save_stat_cache(repo, &stat_cache)?;let mut root_descriptor = Vec::with_capacity(40);
 root_descriptor.extend_from_slice(DAG_MAGIC);
@@ -645,6 +715,9 @@ stats.modified.push(full);
 }
 Ok(())
 }
+
+
+
 
 
 

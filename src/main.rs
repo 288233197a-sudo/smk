@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.9-a",
+    version = "26.4.11",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -234,6 +234,14 @@ pub fn slice_entry<'a>(mmap: &'a Mmap, entry: CasEntry) -> io::Result<&'a [u8]> 
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "CAS offset out of bounds"))
 }
 
+pub fn read_cas_verified(mmap: &Mmap, entry: CasEntry, expected_hash: &[u8; 32]) -> io::Result<Vec<u8>> {
+    let raw = slice_entry(mmap, entry)?;
+    let decoded = decode_cas_bytes(raw, (entry.len & COMPRESSED_FLAG) != 0)?;
+    if Sha256::digest(&decoded).as_slice() != expected_hash {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS object SHA-256 mismatch"));
+    }
+    Ok(decoded)
+}
 pub fn load_index(repo: &Path) -> io::Result<HashMap<[u8; 32], CasEntry>> {
     let mut map = HashMap::new();
     let idx_path = repo.join("cas.idx");
@@ -486,46 +494,37 @@ pub fn ingest_stream_with_parent<R: Read>(
     Ok(epoch_id)
 }
 pub fn stream_to_writer<W: Write>(repo: &Path, version: u32, writer: &mut W) -> io::Result<()> {
-let smask = Smask::from_file(&mask_path(repo, version))?;
-let mmap_opt = map_pack(repo)?;
-let mut hasher = Sha256::new();
-let mut patch_out = Vec::with_capacity(MAX_CHUNK);
-for inst in smask.instructions {
+    let _ = load_index(repo)?;
+    let mmap = map_pack(repo)?;
+    let smask = Smask::from_file(&mask_path(repo, version))?;
+    let mut out = BufWriter::with_capacity(64 * 1024, writer);
+    let mut patch_buf = Vec::new();
 
-match inst {
-Inst::Keep(idx) => {
-                let (expected_h, entry) = smask.dict[idx as usize];
-                if let Some(mmap) = mmap_opt.as_ref() {
-                    if let Ok(slice) = slice_entry(mmap, entry) {
-                        if Sha256::digest(slice).as_slice() == expected_h {
-                            hasher.update(slice);
-                            writer.write_all(slice)?;
-                            continue;
-                        }
-                    }
-                }
-                let fed_data = fed::fetch_federated_chunk(repo, &expected_h)?;
-                hasher.update(&fed_data);
-                writer.write_all(&fed_data)?;
+    for inst in &smask.instructions {
+        match inst {
+            Inst::Keep(d_idx) => {
+                let (h, entry) = smask.dict.get(*d_idx as usize)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Dict index out of bounds"))?;
+                let verified = match mmap.as_ref().and_then(|mm| read_cas_verified(mm, *entry, h).ok()) {
+                    Some(data) => data,
+                    None => crate::fed::fetch_federated_chunk(repo, h)?,
+                };
+                out.write_all(&verified)?;
             }
-Inst::Patch { base_idx, delta } => {
-let (expected_h, entry) = smask.dict[base_idx as usize];
- let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?; let base_slice = slice_entry(mmap, entry)?;
-if Sha256::digest(base_slice).as_slice() != expected_h {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted base chunk for PATCH"));
-}
-apply_delta(base_slice, delta.as_slice(), &mut patch_out)
-.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-hasher.update(&patch_out);
-writer.write_all(&patch_out)?;
-}
-}
-}
-writer.flush()?;
-if hasher.finalize().as_slice() != smask.target_sha256 {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Target stream SHA-256 mismatch"));
-}
-Ok(())
+            Inst::Patch { base_idx, delta } => {
+                let (base_h, entry) = smask.dict.get(*base_idx as usize)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Base dict index out of bounds"))?;
+                let base_data = match mmap.as_ref().and_then(|mm| read_cas_verified(mm, *entry, base_h).ok()) {
+                    Some(data) => data,
+                    None => crate::fed::fetch_federated_chunk(repo, base_h)?,
+                };
+                apply_delta(&base_data, delta, &mut patch_buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                out.write_all(&patch_buf)?;
+            }
+        }
+    }
+    out.flush()
 }
 pub fn cmd_checkout(repo: &Path, rev: &str, version: u32, output: &Path) -> io::Result<()> {
     let (mut pipe_r, mut pipe_w) = io::pipe()?;
@@ -1041,6 +1040,10 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
+
+
 
 
 

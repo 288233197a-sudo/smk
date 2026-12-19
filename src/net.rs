@@ -88,10 +88,10 @@ pub fn cmd_push(repo: &Path, remote: &str, version: u32) -> io::Result<()> {
     let mut sent_bytes = 0u64;
     for (h, entry) in &smask.dict {
         if missing.contains(h) {
-            let slice = crate::slice_entry(&mmap, *entry)?;
-            write_u32(&mut sin, slice.len() as u32)?;
-            sin.write_all(slice)?;
-            sent_bytes += slice.len() as u64;
+            let dec = crate::read_cas_verified(&mmap, *entry, h)?;
+            write_u32(&mut sin, dec.len() as u32)?;
+            sin.write_all(&dec)?;
+            sent_bytes += dec.len() as u64;
         }
     }
     sin.flush()?;
@@ -346,9 +346,10 @@ let mut h = [0u8; 32];
 sin.read_exact(&mut h)?;
 let entry = dict_map.get(&h).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Requested chunk missing"))?;
 let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
-let slice = crate::slice_entry(mmap, *entry)?;
-write_u32(&mut sout, slice.len() as u32)?;
-sout.write_all(slice)?;
+let raw = crate::slice_entry(mmap, *entry)?;
+let dec = crate::decode_cas_bytes(raw, (entry.len & crate::COMPRESSED_FLAG) != 0)?;
+write_u32(&mut sout, dec.len() as u32)?;
+sout.write_all(&dec)?;
 }
 sout.flush()?;
 }
@@ -357,5 +358,6 @@ Ok(())
 _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown protocol command")),
 }
 }
+
 
 

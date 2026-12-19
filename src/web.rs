@@ -571,14 +571,15 @@ stream.write_all(body.as_bytes())?;
 stream.flush()
 }
 pub fn cmd_web(repo: &Path, port: u16) -> io::Result<()> {
-let addr = format!("[::]:{}", port);
+let addr = format!("127.0.0.1:{}", port);
 let listener = TcpListener::bind(&addr)?;
-eprintln!("[smk] full-featured web UI running at http://localhost:{} (Ctrl+C to stop)", port);
+eprintln!("[smk] full-featured web UI running at http://127.0.0.1:{} (Ctrl+C to stop)", port);
 for stream in listener.incoming().flatten() {
 let _ = handle_client(repo, stream);
 }
 Ok(())
 }
+
 
 
 

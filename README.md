@@ -67,7 +67,7 @@ smk push user@server:/srv/project.smk HEAD
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.10)
+## Highlights (v26.4.11)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
 * **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
@@ -81,15 +81,17 @@ MIT OR Apache-2.0
 
 
 
-## Real-World Benchmark vs Git (Windows, Release Build)
+## Real-World Benchmark vs Git (v26.4.11, Windows Release Build)
 
 | Workload | Metric | Git | **smk** | Advantage |
 | :--- | :--- | :--- | :--- | :--- |
-| **50 MB Binary + 16 B Prefix Shift** | Total Disk (2 versions) | 150.06 MB | **50.08 MB** | **3.0x smaller** |
-| **50 MB Binary + 16 B Prefix Shift** | Incremental Snapshot (`v2`) | 1,783 ms | **300 ms** | **5.9x faster** |
-| **50 MB Binary + 16 B Prefix Shift** | Peak RAM (`v2`) | 8.34 MB | **8.04 MB** | **Lower RAM** |
-| **2,000-File Tree (Merkle DAG)** | Total Disk (2 versions) | 1.72 MB | **0.93 MB** | **1.85x smaller** |
-| **2,000-File Tree (Merkle DAG)** | Initial Snapshot (`v1`) | 14,405 ms | **600 ms** | **24.0x faster** |
-| **2,000-File Tree (Merkle DAG)** | Incremental Snapshot (`v2`) | 394 ms | **202 ms** | **1.95x faster** |
-| **2,000-File Tree (Merkle DAG)** | Peak RAM (`v2`) | 8.90 MB | **8.79 MB** | **Lower RAM** |
-| **2,000-File Tree (Merkle DAG)** | Tree Diff (`v1 -> v2`) | 355 ms | **58 ms** | **6.1x faster** |
+| **50 MB Binary + 16 B Prefix Shift** | Repository Only (`.git` vs `.smk`) | 100.06 MB | **50.08 MB** | **2.0x smaller** |
+| **50 MB Binary + 16 B Prefix Shift** | Total With Worktree (2 versions) | 150.06 MB | **100.08 MB** | **1.5x smaller** |
+| **50 MB Binary + 16 B Prefix Shift** | Incremental Snapshot (`v2`) | 1,982 ms | **274 ms** | **7.2x faster** |
+| **50 MB Binary + 16 B Prefix Shift** | Peak RAM (`v2`) | 8.91 MB | **8.18 MB** | **Lower RAM** |
+| **2,000-File Tree (Merkle DAG)** | Repository Only (`.git` vs `.smk`) | 0.36 MB | **0.93 MB** | Per-chunk Deflate + DAG |
+| **2,000-File Tree (Merkle DAG)** | Total With Worktree (2 versions) | 1.72 MB | **2.29 MB** | No loose objects |
+| **2,000-File Tree (Merkle DAG)** | Initial Snapshot (`v1`) | 13,635 ms | **602 ms** | **22.6x faster** |
+| **2,000-File Tree (Merkle DAG)** | Incremental Snapshot (`v2`) | 409 ms | **186 ms** | **2.2x faster** |
+| **2,000-File Tree (Merkle DAG)** | Peak RAM (`v2`) | 8.34 MB | **8.96 MB** | ~Equal (~8.9 MB) |
+| **2,000-File Tree (Merkle DAG)** | Tree Diff (`v1 -> v2`) | 370 ms | **46 ms** | **8.0x faster** |
