@@ -531,15 +531,6 @@ fn find_common_ancestor(repo: &Path, v1: u32, v2: u32) -> Option<u32> {
     }
     None
 }
-let mut cur2 = v2;
-while cur2 > 0 {
-if seen.contains(&cur2) {
-return Some(cur2);
-}
-cur2 = Smask::from_file(&mask_path(repo, cur2)).map(|m| m.base_epoch_id).unwrap_or(0);
-}
-None
-}
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
 let ours_ver = r.resolve("HEAD")?;
 let theirs_ver = r.resolve(source)?;
@@ -873,6 +864,8 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
 
 
 
