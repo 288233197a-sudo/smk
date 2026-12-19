@@ -23,7 +23,7 @@ impl<'a> TxGuard<'a> {
     }
 
     pub fn commit(mut self) -> io::Result<()> {
-        let pack = OpenOptions::new().read(true).open(self.repo.join("cas.pack"))?;
+        let pack = OpenOptions::new().write(true).open(self.repo.join("cas.pack"))?;
         pack.sync_all()?;
         drop(pack);
         let wal = self.repo.join("wal.log");
@@ -127,4 +127,5 @@ impl Drop for RepoLock {
         let _ = fs::remove_file(&self.path);
     }
 }
+
 

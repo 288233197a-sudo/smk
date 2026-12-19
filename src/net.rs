@@ -174,7 +174,7 @@ fn pull_chunk_batch(
         guard.1 += len as u64;
         guard.2.insert(*h, entry);
         guard.3 += len as u64;
-        append_index_entry(repo, h, entry)?;
+        if guard.2.len() % 32 == 0 { guard.0.sync_all()?; crate::save_index(repo, &guard.2)?; }
     }
 
     drop(sin);
@@ -357,4 +357,5 @@ Ok(())
 _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown protocol command")),
 }
 }
+
 

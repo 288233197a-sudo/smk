@@ -13,7 +13,7 @@ mod web;
 use clap::{Parser, Subcommand};
 use delta::{apply_delta, encode_delta, should_use_patch, similarity_score, similarity_sketch};
 use memmap2::Mmap;
-use refs::{append_meta, Refs};
+use refs::Refs;
 use sha2::{Digest, Sha256};
 use smask::{CasEntry, Inst, Smask};
 use std::collections::{HashMap, HashSet};
@@ -84,7 +84,6 @@ enum Commands {
     Log,
     Stats,
     Read {
-        #[arg(default_value = "HEAD")]
         rev: String,
         file: String,
         #[arg(long, default_value_t = 0)]
@@ -389,7 +388,7 @@ tx::atomic_write(&mask_path(repo, epoch_id), &bytes)?;
 let cur_branch = r.head.clone();
 r.branches.insert(cur_branch.clone(), epoch_id);
 r.save(repo)?;
-append_meta(repo, epoch_id, &cur_branch, message)?;
+refs::append_meta_stats(repo, epoch_id, &cur_branch, message, new_b + dedup_b + (patch_bytes as u64), patch_count, patch_bytes as u64, new_b)?;
 eprintln!(
 "[smk] [{}] v{} | mask: {} B | new: {} B | patch: {} ({} B) | dedup: {} B",
 cur_branch, epoch_id, bytes.len(), new_b, patch_count, patch_bytes, dedup_b
@@ -659,6 +658,7 @@ Ok(())
 }
 fn main() -> io::Result<()> {
 let cli = Cli::parse();
+    if cli.repo.exists() && !cli.repo.join("repo.lock").exists() { tx::recover_if_dirty(&cli.repo)?; }
 let r = Refs::load(&cli.repo).unwrap_or_else(|_| Refs {
 head: "main".into(),
 branches: Default::default(),
@@ -714,6 +714,11 @@ Commands::Serve => net::cmd_serve(&cli.repo),
         }
 }
 }
+
+
+
+
+
 
 
 

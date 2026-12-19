@@ -36,7 +36,7 @@ fn test_merkle_dag_dedup_and_virtual_read() {
         .args(["read", "HEAD", "hello.txt", "--offset", "17", "--len", "12"])
         .output()
         .unwrap();
-    assert!(read_out.status.success());
+    assert!(read_out.status.success(), "smk read failed: {}", String::from_utf8_lossy(&read_out.stderr));
     assert_eq!(read_out.stdout, b"SMK_VFS_TEST");
 
     // 4. Checkout & verify
@@ -74,3 +74,4 @@ fn test_wal_crash_recovery_and_stats() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+

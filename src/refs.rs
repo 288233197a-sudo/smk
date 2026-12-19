@@ -71,6 +71,7 @@ impl Refs {
     }
 }
 
+#[allow(dead_code)]
 pub fn append_meta(repo: &Path, epoch: u32, branch: &str, message: &str) -> io::Result<()> {
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let clean_msg = message.replace(['\t', '\n', '\r'], " ");
@@ -159,5 +160,23 @@ pub fn cmd_log(repo: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+
+
+pub fn append_meta_stats(
+    repo: &Path,
+    version: u32,
+    branch: &str,
+    msg: &str,
+    logical_b: u64,
+    patch_cnt: usize,
+    patch_b: u64,
+    new_b: u64,
+) -> io::Result<()> {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let clean_msg = msg.replace(['\t', '\n', '\r'], " ");
+    let mut f = OpenOptions::new().create(true).append(true).open(repo.join("meta.tsv"))?;
+    writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", version, ts, branch, clean_msg, logical_b, patch_cnt, patch_b, new_b)
 }
 
