@@ -1,6 +1,6 @@
 [package]
 name = "smk"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
@@ -8,3 +8,4 @@ clap = { version = "4.5", default-features = false, features = ["std", "derive",
 sha2 = "0.10"
 blake3 = { version = "1.5", default-features = false, features = ["std"] }
 memmap2 = "0.9"
+

@@ -26,7 +26,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "0.1.0",
+    version = "0.2.1",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -627,4 +627,5 @@ Commands::Web { port } => web::cmd_web(&cli.repo, port),
 Commands::Serve => net::cmd_serve(&cli.repo),
 }
 }
+
 

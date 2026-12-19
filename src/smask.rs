@@ -122,15 +122,15 @@ impl Smask {
         for _ in 0..inst_len {
             let mut op = [0u8; 1];
             cur.read_exact(&mut op)?;
-            match op[0] {
-                0x01 | 0x00 => {
+            match (op[0], is_legacy) {
+                (0x01, false) | (0x00, true) => {
                     let idx = read_u32(&mut cur)?;
                     if (idx as usize) >= dict.len() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "KEEP index out of bounds"));
                     }
                     instructions.push(Inst::Keep(idx));
                 }
-                0x02 if !is_legacy => {
+                (0x02, false) => {
                     let base_idx = read_u32(&mut cur)?;
                     if (base_idx as usize) >= dict.len() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH base_idx out of bounds"));
@@ -143,7 +143,7 @@ impl Smask {
                     cur.read_exact(&mut delta)?;
                     instructions.push(Inst::Patch { base_idx, delta });
                 }
-                0x01 if is_legacy => {
+                (0x01, true) => {
                     let base_idx = read_u32(&mut cur)?;
                     if (base_idx as usize) >= dict.len() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "PATCH base_idx out of bounds"));
@@ -182,4 +182,5 @@ impl Smask {
         })
     }
 }
+
 
