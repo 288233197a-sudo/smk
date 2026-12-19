@@ -430,7 +430,7 @@ Inst::Keep(idx) => {
             }
 Inst::Patch { base_idx, delta } => {
 let (expected_h, entry) = smask.dict[base_idx as usize];
- let base_slice = slice_entry(mmap, entry)?;
+ let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?; let base_slice = slice_entry(mmap, entry)?;
 if Sha256::digest(base_slice).as_slice() != expected_h {
 return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted base chunk for PATCH"));
 }
@@ -736,6 +736,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
