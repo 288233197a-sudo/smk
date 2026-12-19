@@ -252,7 +252,7 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
 
     let existing_mmap = map_pack(repo)?;
     let mut base_candidates: Vec<([u8; 32], CasEntry, u64)> = Vec::new();
-    let mut lsh_buckets: [HashMap<u16, Vec<usize>>; 4] = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
+    let mut lsh_buckets: [HashMap<u8, Vec<usize>>; 8] = std::array::from_fn(|_| HashMap::new());
     let mut base_hashes_set: HashSet<[u8; 32]> = HashSet::new();
 
     if base_id > 0 && mask_path(repo, base_id).exists() {
@@ -264,8 +264,8 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
                 let sk = similarity_sketch(slice);
                 let idx = base_candidates.len();
                 base_candidates.push((h, entry, sk));
-                for band in 0..4 {
-                    let key = ((sk >> (band * 16)) & 0xFFFF) as u16;
+                for band in 0..8 {
+                    let key = ((sk >> (band * 8)) & 0xFF) as u8;
                     lsh_buckets[band].entry(key).or_default().push(idx);
                 }
             }
@@ -307,8 +307,8 @@ pub fn ingest_stream<R: Read>(repo: &Path, reader: R, base: Option<u32>, message
         if let Some(ref mmap) = existing_mmap {
             let mut seen_cand = HashSet::new();
             let mut top_cands: Vec<(u32, usize)> = Vec::new();
-            for band in 0..4 {
-                let key = ((chunk_sketch >> (band * 16)) & 0xFFFF) as u16;
+            for band in 0..8 {
+                let key = ((chunk_sketch >> (band * 8)) & 0xFF) as u8;
                 if let Some(bucket) = lsh_buckets[band].get(&key) {
                     for &c_idx in bucket.iter().take(16) {
                         if seen_cand.insert(c_idx) {
@@ -714,6 +714,7 @@ Commands::Serve => net::cmd_serve(&cli.repo),
         }
 }
 }
+
 
 
 
