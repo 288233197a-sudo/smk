@@ -555,18 +555,41 @@ fn build_recursive_base(repo: &Path, bases: &[u32], tmp_ws: &Path) -> io::Result
         return Ok(None);
     }
     let mut acc = materialize_tree_stream(repo, bases[0], tmp_ws, "base_0")?;
+    let mut cur_ep = bases[0];
     for (i, &b_ver) in bases.iter().enumerate().skip(1) {
         let next_s = materialize_tree_stream(repo, b_ver, tmp_ws, &format!("base_{}", i))?;
+        let sub_bases = find_merge_bases(repo, cur_ep, b_ver);
+        let sub_base_stream = if !sub_bases.is_empty() {
+            Some(materialize_tree_stream(repo, sub_bases[0], tmp_ws, &format!("subbase_{}", i))?)
+        } else {
+            None
+        };
         let mut merged_acc = Vec::new();
-        merge::merge_streams_3way::<&[u8], _, _, _>(
-            None,
-            &mut acc.as_slice(),
-            &mut next_s.as_slice(),
-            "virtual_base",
-            Some("ours"),
-            &mut merged_acc,
-        )?;
+        match sub_base_stream {
+            Some(ref sb) => {
+                let mut b_slice = sb.as_slice();
+                merge::merge_streams_3way(
+                    Some(&mut b_slice),
+                    &mut acc.as_slice(),
+                    &mut next_s.as_slice(),
+                    "virtual_base",
+                    Some("ours"),
+                    &mut merged_acc,
+                )?;
+            }
+            None => {
+                merge::merge_streams_3way::<&[u8], _, _, _>(
+                    None,
+                    &mut acc.as_slice(),
+                    &mut next_s.as_slice(),
+                    "virtual_base",
+                    Some("ours"),
+                    &mut merged_acc,
+                )?;
+            }
+        }
         acc = merged_acc;
+        cur_ep = b_ver;
     }
     Ok(Some(acc))
 }
@@ -907,6 +930,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
