@@ -1,3 +1,4 @@
+mod fed;
 mod vfs;
 mod stats;
 mod tx;
@@ -30,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.1",
+    version = "26.4.2",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -117,6 +118,14 @@ enum Commands {
         port: u16,
     },
     #[command(hide = true)]
+    Federate {
+        #[arg(help = "Subcommand: add | list | sync")]
+        action: String,
+        #[arg(help = "Path to peer .smk repository (for add)")]
+        peer: Option<PathBuf>,
+        #[arg(long, help = "Verify SHA-256 of existing peer objects during sync")]
+        verify: bool,
+    },
     Serve,
 }
 
@@ -407,17 +416,23 @@ let mmap = mmap_opt
 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
 match inst {
 Inst::Keep(idx) => {
-let (expected_h, entry) = smask.dict[idx as usize];
-let slice = slice_entry(mmap, entry)?;
-if Sha256::digest(slice).as_slice() != expected_h {
-return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted chunk in CAS"));
-}
-hasher.update(slice);
-writer.write_all(slice)?;
-}
+                let (expected_h, entry) = smask.dict[idx as usize];
+                if let Some(mmap) = mmap_opt.as_ref() {
+                    if let Ok(slice) = slice_entry(mmap, entry) {
+                        if Sha256::digest(slice).as_slice() == expected_h {
+                            hasher.update(slice);
+                            writer.write_all(slice)?;
+                            continue;
+                        }
+                    }
+                }
+                let fed_data = fed::fetch_federated_chunk(repo, &expected_h)?;
+                hasher.update(&fed_data);
+                writer.write_all(&fed_data)?;
+            }
 Inst::Patch { base_idx, delta } => {
 let (expected_h, entry) = smask.dict[base_idx as usize];
-let base_slice = slice_entry(mmap, entry)?;
+let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?; let base_slice = slice_entry(mmap, entry)?;
 if Sha256::digest(base_slice).as_slice() != expected_h {
 return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted base chunk for PATCH"));
 }
@@ -697,7 +712,16 @@ Commands::Push { remote, rev } => net::cmd_push(&cli.repo, &remote, r.resolve(&r
 Commands::Pull { remote, version, jobs } => net::cmd_pull_parallel(&cli.repo, &remote, version, jobs),
 Commands::Mount { rev, port } => vfs::cmd_mount(&cli.repo, &rev, port),
         Commands::Web { port } => web::cmd_web(&cli.repo, port),
-Commands::Serve => net::cmd_serve(&cli.repo),
+Commands::Federate { action, peer, verify } => match action.as_str() {
+            "add" => {
+                let p = peer.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Peer path required for 'federate add'"))?;
+                fed::add_peer(&cli.repo, &p)
+            }
+            "list" => fed::list_peers(&cli.repo),
+            "sync" => fed::sync_federation(&cli.repo, verify),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown federate action: use add | list | sync")),
+        },
+        Commands::Serve => net::cmd_serve(&cli.repo),
         Commands::Stats => stats::cmd_stats(&cli.repo),
         Commands::Read { rev, file, offset, len } => {
             let v = r.resolve(&rev)?;
@@ -714,6 +738,8 @@ Commands::Serve => net::cmd_serve(&cli.repo),
         }
 }
 }
+
+
 
 
 
