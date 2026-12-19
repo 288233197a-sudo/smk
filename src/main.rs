@@ -640,7 +640,6 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
         return Ok(());
     }
 
-    // Legacy / stream fallback с 3-way merge по рекурсивному общему предку
     let res = (|| -> io::Result<usize> {
         let base_stream = build_recursive_base(repo, &bases, &tmp_ws)?;
         let mut s_merged = Vec::new();
@@ -908,6 +907,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
