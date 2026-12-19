@@ -411,9 +411,7 @@ let mmap_opt = map_pack(repo)?;
 let mut hasher = Sha256::new();
 let mut patch_out = Vec::with_capacity(MAX_CHUNK);
 for inst in smask.instructions {
-let mmap = mmap_opt
-.as_ref()
-.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
+
 match inst {
 Inst::Keep(idx) => {
                 let (expected_h, entry) = smask.dict[idx as usize];
@@ -432,7 +430,7 @@ Inst::Keep(idx) => {
             }
 Inst::Patch { base_idx, delta } => {
 let (expected_h, entry) = smask.dict[base_idx as usize];
-let mmap = mmap_opt.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?; let base_slice = slice_entry(mmap, entry)?;
+ let base_slice = slice_entry(mmap, entry)?;
 if Sha256::digest(base_slice).as_slice() != expected_h {
 return Err(io::Error::new(io::ErrorKind::InvalidData, "Corrupted base chunk for PATCH"));
 }
@@ -738,6 +736,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
