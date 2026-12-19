@@ -1,5 +1,5 @@
 [package]
-name = "smk"
+name = "smk-vcs"
 version = "26.4.2"
 edition = "2021"
 description = "Zero-copy streaming content-addressable version control without working trees"
@@ -18,4 +18,9 @@ memmap2 = "0.9"
 
 
 
+
+
+[[bin]]
+name = "smk"
+path = "src/main.rs"
 
