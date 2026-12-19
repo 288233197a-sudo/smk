@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -301,3 +302,4 @@ fn test_federation_resilience_offline_corrupt_and_idempotent_sync() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
