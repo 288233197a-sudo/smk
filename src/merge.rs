@@ -1,7 +1,7 @@
 use crate::tree::{sanitize_rel_path, TREE_MAGIC};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 fn spool_tree_to_temp<R: Read>(reader: &mut R, prefix: &str) -> io::Result<(PathBuf, BTreeMap<String, (u64, u64)>)> {
@@ -40,7 +40,6 @@ fn spool_tree_to_temp<R: Read>(reader: &mut R, prefix: &str) -> io::Result<(Path
 }
 
 fn files_equal(f1: &mut File, off1: u64, f2: &mut File, off2: u64, len: u64) -> io::Result<bool> {
-    use std::io::{Seek, SeekFrom};
     f1.seek(SeekFrom::Start(off1))?;
     f2.seek(SeekFrom::Start(off2))?;
     let mut b1 = [0u8; 32 * 1024];
@@ -59,7 +58,6 @@ fn files_equal(f1: &mut File, off1: u64, f2: &mut File, off2: u64, len: u64) -> 
 }
 
 fn write_tree_entry<W: Write>(out: &mut W, path: &str, src: &mut File, off: u64, len: u64) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom};
     let p_bytes = path.as_bytes();
     out.write_all(&(p_bytes.len() as u16).to_le_bytes())?;
     out.write_all(p_bytes)?;
@@ -68,6 +66,14 @@ fn write_tree_entry<W: Write>(out: &mut W, path: &str, src: &mut File, off: u64,
     let mut limited = src.take(len);
     io::copy(&mut limited, out)?;
     Ok(())
+}
+
+fn write_raw_tree_entry<W: Write>(out: &mut W, path: &str, data: &[u8]) -> io::Result<()> {
+    let p_bytes = path.as_bytes();
+    out.write_all(&(p_bytes.len() as u16).to_le_bytes())?;
+    out.write_all(p_bytes)?;
+    out.write_all(&(data.len() as u64).to_le_bytes())?;
+    out.write_all(data)
 }
 
 pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
@@ -97,25 +103,8 @@ pub fn merge_streams_streaming<R1: Read, R2: Read, W: Write>(
                 match idx2.get(path) {
                     None => write_tree_entry(out, path, &mut f1, off1, len1)?,
                     Some(&(off2, len2)) if len1 == len2 && files_equal(&mut f1, off1, &mut f2, off2, len1)? => {
-                        if len1 <= 1024 * 1024 && len2 <= 1024 * 1024 {
-                                    use std::io::{Seek, SeekFrom};
-                                    let (mut b1, mut b2) = (vec![0u8; len1 as usize], vec![0u8; len2 as usize]);
-                                    f1.seek(SeekFrom::Start(off1))?;
-                                    f1.read_exact(&mut b1)?;
-                                    f2.seek(SeekFrom::Start(off2))?;
-                                    f2.read_exact(&mut b2)?;
-                                    if let (Ok(t1), Ok(t2)) = (std::str::from_utf8(&b1), std::str::from_utf8(&b2)) {
-                                        let merged_txt = format!("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> {}\n", t1.trim_end(), t2.trim_end(), their_label);
-                                        let mb = merged_txt.as_bytes();
-                                        let pb = path.as_bytes();
-                                        out.write_all(&(pb.len() as u16).to_le_bytes())?;
-                                        out.write_all(pb)?;
-                                        out.write_all(&(mb.len() as u64).to_le_bytes())?;
-                                        out.write_all(mb)?;
-                                        continue;
-  }
-}
-write_tree_entry(out, path, &mut f1, off1, len1)?;
+                        // Одинаковые файлы сохраняются без изменений и без конфликтных маркеров
+                        write_tree_entry(out, path, &mut f1, off1, len1)?;
                     }
                     Some(&(off2, len2)) => {
                         conflicts += 1;
@@ -123,25 +112,26 @@ write_tree_entry(out, path, &mut f1, off1, len1)?;
                             Some("theirs") => write_tree_entry(out, path, &mut f2, off2, len2)?,
                             Some("ours") => write_tree_entry(out, path, &mut f1, off1, len1)?,
                             _ => {
+                                // Для текстовых файлов до 1 МБ формируем классические маркеры конфликта
                                 if len1 <= 1024 * 1024 && len2 <= 1024 * 1024 {
-                                    use std::io::{Seek, SeekFrom};
                                     let (mut b1, mut b2) = (vec![0u8; len1 as usize], vec![0u8; len2 as usize]);
                                     f1.seek(SeekFrom::Start(off1))?;
                                     f1.read_exact(&mut b1)?;
                                     f2.seek(SeekFrom::Start(off2))?;
                                     f2.read_exact(&mut b2)?;
                                     if let (Ok(t1), Ok(t2)) = (std::str::from_utf8(&b1), std::str::from_utf8(&b2)) {
-                                        let merged_txt = format!("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> {}\n", t1.trim_end(), t2.trim_end(), their_label);
-                                        let mb = merged_txt.as_bytes();
-                                        let pb = path.as_bytes();
-                                        out.write_all(&(pb.len() as u16).to_le_bytes())?;
-                                        out.write_all(pb)?;
-                                        out.write_all(&(mb.len() as u64).to_le_bytes())?;
-                                        out.write_all(mb)?;
+                                        let merged_txt = format!(
+                                            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> {}\n",
+                                            t1.trim_end_matches(['\r', '\n']),
+                                            t2.trim_end_matches(['\r', '\n']),
+                                            their_label
+                                        );
+                                        write_raw_tree_entry(out, path, merged_txt.as_bytes())?;
                                         continue;
-  }
-}
-write_tree_entry(out, path, &mut f1, off1, len1)?;
+                                    }
+                                }
+                                // Для бинарных или крупных файлов сохраняем обе версии
+                                write_tree_entry(out, path, &mut f1, off1, len1)?;
                                 let conflict_path = format!("{}.conflict.{}", path, their_label);
                                 write_tree_entry(out, &conflict_path, &mut f2, off2, len2)?;
                             }
@@ -166,7 +156,6 @@ write_tree_entry(out, path, &mut f1, off1, len1)?;
         return res;
     }
 
-    // Raw binary stream merge in O(1) RAM
     match strategy {
         Some("theirs") => {
             out.write_all(&m2)?;
@@ -180,4 +169,3 @@ write_tree_entry(out, path, &mut f1, off1, len1)?;
     out.flush()?;
     Ok(1)
 }
-

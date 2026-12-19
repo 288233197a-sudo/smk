@@ -303,3 +303,74 @@ fn test_federation_resilience_offline_corrupt_and_idempotent_sync() {
     let _ = fs::remove_dir_all(&ws);
 }
 
+
+#[test]
+fn test_merge_identical_vs_conflicting_text_files() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("merge_txt");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // Базовый коммит v1 на ветке main
+    fs::write(dir.join("same.txt"), b"identical line 1\nidentical line 2\n").unwrap();
+    fs::write(dir.join("diff.txt"), b"main version\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Создаём ветку feature и меняем только diff.txt, оставляя same.txt идентичным
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "feature", "-s"]).status().unwrap().success());
+    fs::write(dir.join("diff.txt"), b"feature version\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // Переключаемся обратно на main и мержим feature
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["merge", "feature"]).status().unwrap().success());
+
+    let merged_out = ws.join("merged_out");
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["checkout", "HEAD"]).arg(&merged_out).status().unwrap().success());
+
+    // same.txt НЕ должен содержать маркеров конфликта
+    let same_content = fs::read_to_string(merged_out.join("same.txt")).unwrap();
+    assert_eq!(same_content, "identical line 1\nidentical line 2\n");
+    assert!(!same_content.contains("<<<<<<<"));
+
+    // diff.txt ДОЛЖЕН содержать классические маркеры конфликта
+    let diff_content = fs::read_to_string(merged_out.join("diff.txt")).unwrap();
+    assert!(diff_content.contains("<<<<<<< HEAD\nmain version\n=======\nfeature version\n>>>>>>> feature"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn test_wal_rollback_empty_refs_and_federation_state() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("wal_fed_empty");
+    let repo = ws.join(".smk");
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+    // Очищаем refs.tsv в 0 байт, имитируя пустой начальный файл
+    fs::write(repo.join("refs.tsv"), b"").unwrap();
+
+    // Пишем SMKWAL v3 с пустыми refs.tsv и federation_state.tsv
+    let mut wal = Vec::new();
+    wal.extend_from_slice(b"SMKWAL\x03\x00");
+    wal.extend_from_slice(&0u64.to_le_bytes()); // pack_len
+    wal.extend_from_slice(&0u64.to_le_bytes()); // meta_len
+    wal.extend_from_slice(&0u32.to_le_bytes()); // max_ver
+    wal.extend_from_slice(&0u32.to_le_bytes()); // idx_len
+    wal.extend_from_slice(&0u32.to_le_bytes()); // refs_len (0 байт!)
+    wal.extend_from_slice(&0u32.to_le_bytes()); // fed_state_len (0 байт!)
+    fs::write(repo.join("wal.log"), &wal).unwrap();
+
+    // Имитируем грязную запись в refs.tsv и federation_state.tsv после сбоя
+    fs::write(repo.join("refs.tsv"), b"HEAD\tmain\nmain\t99\n").unwrap();
+    fs::write(repo.join("federation_state.tsv"), b"/peer\t1\t99\n").unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("log").status().unwrap().success());
+    assert_eq!(fs::read(repo.join("refs.tsv")).unwrap().len(), 0);
+    assert_eq!(fs::read(repo.join("federation_state.tsv")).unwrap().len(), 0);
+
+    let _ = fs::remove_dir_all(&ws);
+}
