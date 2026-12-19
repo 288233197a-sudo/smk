@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.11",
+    version = "26.4.12",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -1040,6 +1040,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 

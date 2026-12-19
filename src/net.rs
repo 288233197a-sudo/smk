@@ -249,6 +249,8 @@ pub fn cmd_pull_parallel(repo: &Path, remote: &str, version: u32, jobs: usize) -
     }
 
     let guard = sink.lock().unwrap();
+    guard.0.sync_all()?;
+    crate::save_index(repo, &guard.2)?;
     for (h, e) in &mut smask.dict {
         if let Some(&upd) = guard.2.get(h) {
             *e = upd;
@@ -358,6 +360,10 @@ Ok(())
 _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown protocol command")),
 }
 }
+
+
+
+
 
 
 

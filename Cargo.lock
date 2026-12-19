@@ -259,7 +259,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smk-vcs"
-version = "26.4.11"
+version = "26.4.12"
 dependencies = [
  "blake3",
  "clap",

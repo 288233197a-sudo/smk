@@ -139,7 +139,7 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
                         pack_offset += disk_len;
                         replicated_chunks += 1;
                         let _ = decoded;
-                        replicated_bytes += entry.len as u64;
+                        replicated_bytes += (entry.len & !crate::COMPRESSED_FLAG) as u64;
                     }
                     _ => {
                         skipped_corrupt += 1;
@@ -213,6 +213,7 @@ pub fn sync_federation(repo: &Path, verify: bool) -> io::Result<()> {
     );
     Ok(())
 }
+
 
 
 

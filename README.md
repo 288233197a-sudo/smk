@@ -67,7 +67,7 @@ smk push user@server:/srv/project.smk HEAD
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.11)
+## Highlights (v26.4.12)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
 * **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
@@ -81,7 +81,7 @@ MIT OR Apache-2.0
 
 
 
-## Real-World Benchmark vs Git (v26.4.11, Windows Release Build)
+## Real-World Benchmark vs Git (v26.4.12, Windows Release Build)
 
 | Workload | Metric | Git | **smk** | Advantage |
 | :--- | :--- | :--- | :--- | :--- |
@@ -95,3 +95,4 @@ MIT OR Apache-2.0
 | **2,000-File Tree (Merkle DAG)** | Incremental Snapshot (`v2`) | 409 ms | **186 ms** | **2.2x faster** |
 | **2,000-File Tree (Merkle DAG)** | Peak RAM (`v2`) | 8.34 MB | **8.96 MB** | ~Equal (~8.9 MB) |
 | **2,000-File Tree (Merkle DAG)** | Tree Diff (`v1 -> v2`) | 370 ms | **46 ms** | **8.0x faster** |
+
