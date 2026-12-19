@@ -77,37 +77,17 @@ pub fn apply_delta(base: &[u8], delta: &[u8], out: &mut Vec<u8>) -> Result<(), &
 }
 
 pub fn should_use_patch(base_len: usize, target_len: usize, delta: &[u8]) -> bool {
-    // 1. Никогда не используем PATCH для совсем мелких чанков (< 512 B) — дешевле сохранить целиком
-    if target_len < 512 || delta.len() >= target_len {
+    if delta.len() < 8 || target_len < 512 || delta.len() >= target_len {
         return false;
     }
+    let pref = u32::from_le_bytes(delta[0..4].try_into().unwrap()) as usize;
+    let suff = u32::from_le_bytes(delta[4..8].try_into().unwrap()) as usize;
+    let mid_len = delta.len() - 8;
+
+    if pref + suff > base_len || pref + mid_len + suff != target_len {
+        return false;
+    }
+
     let saved = target_len.saturating_sub(delta.len());
-    // 2. Минимальная чистая экономия — хотя бы 128 байт (иначе накладные расходы в .smask не окупаются)
-    if saved < 128 {
-        return false;
-    }
-    // 3. Оцениваем CPU-стоимость реконструкции (считаем количество операций COPY/ADD в дельте)
-    let mut pos = 0;
-    let mut ops = 0usize;
-    while pos < delta.len() {
-        let tag = delta[pos];
-        pos += 1;
-        ops += 1;
-        if tag == 0 {
-            if pos + 8 > delta.len() { return false; }
-            pos += 8;
-        } else if tag == 1 {
-            if pos + 4 > delta.len() { return false; }
-            let l = u32::from_le_bytes(delta[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4 + l;
-        } else {
-            return false;
-        }
-    }
-    // Если фрагментация слишком высокая (> 64 операций на чанк), требует более высокий выигрыш по месту (минимум 65%)
-    let max_ratio_pct = if ops > 64 { 35 } else if base_len > 128 * 1024 { 45 } else { 55 };
-    delta.len() * 100 <= target_len * max_ratio_pct
+    saved >= 128 && delta.len() * 2 <= target_len
 }
-
-
-
