@@ -179,7 +179,7 @@ pub fn merge_streams_3way<Rb: Read, R1: Read, R2: Read, W: Write>(
                             }
                         }
                     }
-                    // 2. Файл есть только в ours
+                    // 2. Файл есть только в ours (удалён в theirs)
                     (Some((offb, lenb)), Some((off1, len1)), None) => {
                         if let Some(fb) = fb_opt.as_mut() {
                             if len1 == lenb && files_equal(&mut f1, off1, fb, offb, len1)? {
@@ -187,12 +187,16 @@ pub fn merge_streams_3way<Rb: Read, R1: Read, R2: Read, W: Write>(
                                 continue;
                             }
                         }
-                        write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                        // Конфликт delete/modify: в ours файл изменён, в theirs удалён
+                        conflicts += 1;
+                        if strategy != Some("theirs") {
+                            write_tree_entry(out, &path, &mut f1, off1, len1)?;
+                        }
                     }
                     (None, Some((off1, len1)), None) => {
                         write_tree_entry(out, &path, &mut f1, off1, len1)?;
                     }
-                    // 3. Файл есть только в theirs
+                    // 3. Файл есть только в theirs (удалён в ours)
                     (Some((offb, lenb)), None, Some((off2, len2))) => {
                         if let Some(fb) = fb_opt.as_mut() {
                             if len2 == lenb && files_equal(&mut f2, off2, fb, offb, len2)? {
@@ -200,7 +204,11 @@ pub fn merge_streams_3way<Rb: Read, R1: Read, R2: Read, W: Write>(
                                 continue;
                             }
                         }
-                        write_tree_entry(out, &path, &mut f2, off2, len2)?;
+                        // Конфликт delete/modify: в theirs файл изменён, в ours удалён
+                        conflicts += 1;
+                        if strategy != Some("ours") {
+                            write_tree_entry(out, &path, &mut f2, off2, len2)?;
+                        }
                     }
                     (None, None, Some((off2, len2))) => {
                         write_tree_entry(out, &path, &mut f2, off2, len2)?;
@@ -234,3 +242,4 @@ io::copy(ours_r, out)?;
 out.flush()?;
 Ok(1)
 }
+

@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.5",
+    version = "26.4.6",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -559,7 +559,7 @@ let mut cur = s_merged.as_slice();
 let mut mg = [0u8; 8];
 cur.read_exact(&mut mg)?;
 tree::unpack_tree(&mut cur, &merged_dir)?;
-dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?;
+let merge_ep = dag::ingest_dir_dag(repo, &merged_dir, Some(ours_ver), &msg)?; refs::record_merge_parent(repo, merge_ep, theirs_ver)?;
 Ok(conflicts)
 })();
 let _ = fs::remove_dir_all(&tmp_ws);
@@ -585,7 +585,7 @@ let t_merge = std::thread::spawn(move || -> io::Result<usize> {
 let mut bw = BufWriter::new(&mut w_out);
 merge::merge_streams_3way::<&[u8], _, _, _>(None, &mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
 });
-ingest_stream(repo, r_out, Some(ours_ver), &msg)?;
+let merge_ep = ingest_stream(repo, r_out, Some(ours_ver), &msg)?; refs::record_merge_parent(repo, merge_ep, theirs_ver)?;
 t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
 t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
 let conflicts = t_merge
@@ -828,6 +828,8 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
+
 
 
 

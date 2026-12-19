@@ -418,3 +418,42 @@ fn test_true_3way_merge_with_common_ancestor() {
     let _ = fs::remove_dir_all(&ws);
 }
 
+
+#[test]
+fn test_delete_modify_conflict_and_multi_parent_lca() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("del_mod_lca");
+    let repo = ws.join(".smk");
+    let dir = ws.join("tree");
+    fs::create_dir_all(&dir).unwrap();
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // v1 (общий предок)
+    fs::write(dir.join("target.txt"), b"v1_base\n").unwrap();
+    fs::write(dir.join("shared.txt"), b"initial\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v2 на ветке feature: изменяет target.txt и shared.txt
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "feature", "-s"]).status().unwrap().success());
+    fs::write(dir.join("target.txt"), b"modified_in_feature\n").unwrap();
+    fs::write(dir.join("shared.txt"), b"feature_v2\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    // v3 на main: удаляет target.txt, оставляет shared.txt как в базе -> конфликт delete/modify при merge feature!
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["branch", "main", "-s"]).status().unwrap().success());
+    fs::remove_file(dir.join("target.txt")).unwrap();
+    fs::write(dir.join("shared.txt"), b"initial\n").unwrap();
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&dir).status().unwrap().success());
+
+    let merge_out = Command::new(bin).arg("--repo").arg(&repo).args(["merge", "feature"]).output().unwrap();
+    assert!(merge_out.status.success());
+    let stderr = String::from_utf8_lossy(&merge_out.stderr);
+    assert!(stderr.contains("1 conflict(s)"), "Expected delete/modify conflict warning, got: {}", stderr);
+
+    // Проверяем, что в v4 записан второй родитель v2 в parents.tsv (полноценный DAG предков)
+    let parents_tsv = fs::read_to_string(repo.join("parents.tsv")).unwrap();
+    assert!(parents_tsv.contains("4\t2"), "Expected second parent '4\t2' in parents.tsv, got: {}", parents_tsv);
+
+    let _ = fs::remove_dir_all(&ws);
+}

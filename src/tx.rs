@@ -132,7 +132,7 @@ impl<'a> TxGuard<'a> {
         let wal = self.repo.join("wal.log");
         if wal.exists() {
             fs::remove_file(wal)?;
-            sync_dir(self.repo);
+            sync_dir(self.repo)?;
         }
         self.committed = true;
         Ok(())
@@ -147,23 +147,29 @@ impl<'a> Drop for TxGuard<'a> {
     }
 }
 
-fn sync_dir(dir: &Path) {
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+        let d = File::open(dir)?;
+        d.sync_all()?;
+        Ok(())
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        if let Ok(d) = OpenOptions::new()
+        match OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(dir)
         {
-            let _ = d.sync_all();
+            Ok(d) => match d.sync_all() {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+                Err(e) => Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => Err(e),
         }
     }
 }
@@ -205,7 +211,7 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
 
     let res = atomic_replace(&tmp_path, target);
     if let Some(parent) = target.parent() {
-        sync_dir(parent);
+        sync_dir(parent)?;
     }
     res
 }
@@ -291,4 +297,5 @@ let _ = fs::remove_file(e.path());
 fs::remove_file(&wal_path)?;
 Ok(())
 }
+
 

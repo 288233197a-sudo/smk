@@ -180,3 +180,22 @@ pub fn append_meta_stats(
     writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", version, ts, branch, clean_msg, logical_b, patch_cnt, patch_b, new_b)
 }
 
+
+pub fn record_merge_parent(repo: &Path, epoch_id: u32, second_parent: u32) -> io::Result<()> {
+    let mut f = OpenOptions::new().create(true).append(true).open(repo.join("parents.tsv"))?;
+    writeln!(f, "{}\t{}", epoch_id, second_parent)
+}
+
+pub fn load_merge_parents(repo: &Path) -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    if let Ok(raw) = fs::read_to_string(repo.join("parents.tsv")) {
+        for line in raw.lines() {
+            if let Some((a, b)) = line.split_once('\t') {
+                if let (Ok(ep), Ok(p2)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                    map.insert(ep, p2);
+                }
+            }
+        }
+    }
+    map
+}
