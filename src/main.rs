@@ -31,7 +31,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.7",
+    version = "26.4.8",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -508,40 +508,90 @@ fn ancestor_distances(repo: &Path, start: u32, merge_parents: &HashMap<u32, u32>
     dists
 }
 
-fn find_common_ancestor(repo: &Path, v1: u32, v2: u32) -> Option<u32> {
+fn find_merge_bases(repo: &Path, v1: u32, v2: u32) -> Vec<u32> {
     let merge_parents = refs::load_merge_parents(repo);
     let d1 = ancestor_distances(repo, v1, &merge_parents);
     let d2 = ancestor_distances(repo, v2, &merge_parents);
 
-    // Выбираем общего предка с минимальной суммарной дистанцией (при равенстве — более свежую эпоху)
-    d1.into_iter()
+    let mut common: Vec<(u32, u32)> = d1
+        .into_iter()
         .filter_map(|(ep, dist1)| d2.get(&ep).map(|&dist2| (ep, dist1 + dist2)))
-        .min_by(|(ep_a, sum_a), (ep_b, sum_b)| sum_a.cmp(sum_b).then_with(|| ep_b.cmp(ep_a)))
-        .map(|(ep, _)| ep)
+        .collect();
+    if common.is_empty() {
+        return Vec::new();
+    }
+    common.sort_by(|(ep_a, sum_a), (ep_b, sum_b)| sum_a.cmp(sum_b).then_with(|| ep_a.cmp(ep_b)));
+
+    let mut bases: Vec<u32> = Vec::new();
+    for (cand, _) in common {
+        let is_ancestor = bases
+            .iter()
+            .any(|&b| ancestor_distances(repo, b, &merge_parents).contains_key(&cand));
+        if !is_ancestor {
+            bases.push(cand);
+        }
+    }
+    bases
 }
+
+fn materialize_tree_stream(repo: &Path, ver: u32, tmp_ws: &Path, tag: &str) -> io::Result<Vec<u8>> {
+    let mut desc = Vec::new();
+    stream_to_writer(repo, ver, &mut desc)?;
+    if desc.len() == 40 && &desc[..8] == dag::DAG_MAGIC {
+        let mut rh = [0u8; 32];
+        rh.copy_from_slice(&desc[8..40]);
+        let dir = tmp_ws.join(tag);
+        dag::checkout_dag(repo, &rh, &dir)?;
+        let mut s = Vec::new();
+        tree::stream_dir(&dir, &mut s)?;
+        Ok(s)
+    } else {
+        Ok(desc)
+    }
+}
+
+fn build_recursive_base(repo: &Path, bases: &[u32], tmp_ws: &Path) -> io::Result<Option<Vec<u8>>> {
+    if bases.is_empty() {
+        return Ok(None);
+    }
+    let mut acc = materialize_tree_stream(repo, bases[0], tmp_ws, "base_0")?;
+    for (i, &b_ver) in bases.iter().enumerate().skip(1) {
+        let next_s = materialize_tree_stream(repo, b_ver, tmp_ws, &format!("base_{}", i))?;
+        let mut merged_acc = Vec::new();
+        merge::merge_streams_3way::<&[u8], _, _, _>(
+            None,
+            &mut acc.as_slice(),
+            &mut next_s.as_slice(),
+            "virtual_base",
+            Some("ours"),
+            &mut merged_acc,
+        )?;
+        acc = merged_acc;
+    }
+    Ok(Some(acc))
+}
+
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
     let ours_ver = r.resolve("HEAD")?;
     let theirs_ver = r.resolve(source)?;
-    let lca_ver = find_common_ancestor(repo, ours_ver, theirs_ver);
+    let bases = find_merge_bases(repo, ours_ver, theirs_ver);
     let msg = format!("merge '{}' (v{}) into {}", source, theirs_ver, r.head);
 
     let (mut d1, mut d2) = (Vec::new(), Vec::new());
-    if stream_to_writer(repo, ours_ver, &mut d1).is_ok()
-        && stream_to_writer(repo, theirs_ver, &mut d2).is_ok()
-        && d1.len() == 40
-        && d2.len() == 40
-        && &d1[..8] == dag::DAG_MAGIC
-        && &d2[..8] == dag::DAG_MAGIC
-    {
+    stream_to_writer(repo, ours_ver, &mut d1)?;
+    stream_to_writer(repo, theirs_ver, &mut d2)?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_ws = std::env::temp_dir().join(format!("smk_merge_ws_{}_{}", std::process::id(), ts));
+
+    if d1.len() == 40 && d2.len() == 40 && &d1[..8] == dag::DAG_MAGIC && &d2[..8] == dag::DAG_MAGIC {
         let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
         r1.copy_from_slice(&d1[8..40]);
         r2.copy_from_slice(&d2[8..40]);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp_ws = std::env::temp_dir().join(format!("smk_dag_merge_{}_{}", std::process::id(), ts));
-        let (p_ours, p_theirs, p_base) = (tmp_ws.join("ours"), tmp_ws.join("theirs"), tmp_ws.join("base"));
+        let (p_ours, p_theirs) = (tmp_ws.join("ours"), tmp_ws.join("theirs"));
 
         let res = (|| -> io::Result<usize> {
             dag::checkout_dag(repo, &r1, &p_ours)?;
@@ -550,25 +600,7 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
             tree::stream_dir(&p_ours, &mut s_ours)?;
             tree::stream_dir(&p_theirs, &mut s_theirs)?;
 
-            let base_stream: Option<Vec<u8>> = match lca_ver {
-                Some(bv) => {
-                    let mut db = Vec::new();
-                    stream_to_writer(repo, bv, &mut db)?;
-                    if db.len() != 40 || &db[..8] != dag::DAG_MAGIC {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Common ancestor v{} is not a valid Merkle DAG", bv),
-                        ));
-                    }
-                    let mut rb = [0u8; 32];
-                    rb.copy_from_slice(&db[8..40]);
-                    dag::checkout_dag(repo, &rb, &p_base)?;
-                    let mut sb = Vec::new();
-                    tree::stream_dir(&p_base, &mut sb)?;
-                    Some(sb)
-                }
-                None => None,
-            };
+            let base_stream = build_recursive_base(repo, &bases, &tmp_ws)?;
 
             let conflicts = match base_stream {
                 Some(ref sb) => {
@@ -608,31 +640,36 @@ pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) ->
         return Ok(());
     }
 
-    let (mut r1, mut w1) = io::pipe()?;
-    let (mut r2, mut w2) = io::pipe()?;
-    let (r_out, mut w_out) = io::pipe()?;
-    let (repo1, repo2) = (repo.to_path_buf(), repo.to_path_buf());
-    let src_label = source.to_string();
-    let strat_owned = strategy.map(|s| s.to_string());
-
-    let t1 = std::thread::spawn(move || -> io::Result<()> {
-        stream_to_writer(&repo1, ours_ver, &mut BufWriter::new(&mut w1))
-    });
-    let t2 = std::thread::spawn(move || -> io::Result<()> {
-        stream_to_writer(&repo2, theirs_ver, &mut BufWriter::new(&mut w2))
-    });
-    let t_merge = std::thread::spawn(move || -> io::Result<usize> {
-        let mut bw = BufWriter::new(&mut w_out);
-        merge::merge_streams_3way::<&[u8], _, _, _>(None, &mut r1, &mut r2, &src_label, strat_owned.as_deref(), &mut bw)
-    });
-
-    ingest_stream_with_parent(repo, r_out, Some(ours_ver), Some(theirs_ver), &msg)?;
-    t1.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 1 failed"))??;
-    t2.join().map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge stream 2 failed"))??;
-    let conflicts = t_merge
-        .join()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Merge worker panicked"))??;
-
+    // Legacy / stream fallback с 3-way merge по рекурсивному общему предку
+    let res = (|| -> io::Result<usize> {
+        let base_stream = build_recursive_base(repo, &bases, &tmp_ws)?;
+        let mut s_merged = Vec::new();
+        let conflicts = match base_stream {
+            Some(ref sb) => {
+                let mut b_slice = sb.as_slice();
+                merge::merge_streams_3way(
+                    Some(&mut b_slice),
+                    &mut d1.as_slice(),
+                    &mut d2.as_slice(),
+                    source,
+                    strategy,
+                    &mut s_merged,
+                )?
+            }
+            None => merge::merge_streams_3way::<&[u8], _, _, _>(
+                None,
+                &mut d1.as_slice(),
+                &mut d2.as_slice(),
+                source,
+                strategy,
+                &mut s_merged,
+            )?,
+        };
+        ingest_stream_with_parent(repo, s_merged.as_slice(), Some(ours_ver), Some(theirs_ver), &msg)?;
+        Ok(conflicts)
+    })();
+    let _ = fs::remove_dir_all(&tmp_ws);
+    let conflicts = res?;
     if conflicts > 0 {
         eprintln!("[smk] warning: {} conflict(s) saved as '*.conflict.{}'", conflicts, source);
     }
@@ -871,6 +908,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         }
 }
 }
+
 
 
 
