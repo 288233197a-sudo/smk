@@ -1,11 +1,76 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{}", pid)).exists()
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            return s.contains(&pid.to_string());
+        }
+        true
+    }
+}
+
+pub struct RepoLock {
+    path: PathBuf,
+}
+
+impl RepoLock {
+    pub fn acquire(repo: &Path) -> io::Result<Self> {
+        let lock_path = repo.join("repo.lock");
+        for attempt in 0..40 {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    let _ = f.sync_all();
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(raw) = fs::read_to_string(&lock_path) {
+                        if let Ok(owner_pid) = raw.trim().parse::<u32>() {
+                            if owner_pid != std::process::id() && !is_pid_alive(owner_pid) {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if attempt == 39 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Repository is locked by an active smk process (repo.lock)",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 pub struct TxGuard<'a> {
-    _lock: RepoLock,
     repo: &'a Path,
     committed: bool,
+    _lock: RepoLock,
 }
 
 impl<'a> TxGuard<'a> {
@@ -18,7 +83,7 @@ impl<'a> TxGuard<'a> {
         f.write_all(&pack_len.to_le_bytes())?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&wal_tmp, repo.join("wal.log"))?;
+        atomic_replace(&wal_tmp, &repo.join("wal.log"))?;
         Ok(Self { repo, committed: false, _lock: lock })
     }
 
@@ -43,20 +108,43 @@ impl<'a> Drop for TxGuard<'a> {
     }
 }
 
+fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(tmp_path, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
+            }
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+            let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let dst_w: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(e),
+    }
+}
+
 pub fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp_os = target.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(tmp_os);
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
 
     let mut f = File::create(&tmp_path)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
 
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
-    fs::rename(&tmp_path, target)
+    atomic_replace(&tmp_path, target)
 }
 
 pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
@@ -81,7 +169,6 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
             }
         }
     }
-    // Remove leftover temporary files
     if let Ok(entries) = fs::read_dir(repo) {
         for e in entries.flatten() {
             if e.file_name().to_string_lossy().ends_with(".tmp") {
@@ -92,40 +179,3 @@ pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
     fs::remove_file(&wal_path)?;
     Ok(())
 }
-
-pub struct RepoLock {
-    path: std::path::PathBuf,
-}
-
-impl RepoLock {
-    pub fn acquire(repo: &Path) -> io::Result<Self> {
-        let lock_path = repo.join("repo.lock");
-        for attempt in 0..50 {
-            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if attempt == 49 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "Repository is locked by another running smk process (repo.lock)",
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
-    }
-}
-
-impl Drop for RepoLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-

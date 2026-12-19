@@ -75,3 +75,47 @@ fn test_wal_crash_recovery_and_stats() {
     let _ = fs::remove_dir_all(&ws);
 }
 
+
+#[test]
+fn test_stale_repolock_and_lsh_patch_efficiency() {
+    let bin = env!("CARGO_BIN_EXE_smk");
+    let ws = temp_workspace("lsh_lock");
+    let repo = ws.join(".smk");
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
+
+    // 1. Имитируем зависший repo.lock от упавшего процесса с несуществующим PID 999999
+    fs::write(repo.join("repo.lock"), "999999").unwrap();
+
+    // 2. Создаём 320 КБ псевдослучайных данных (несколько FastCDC-чанков)
+    let mut base_data = Vec::with_capacity(320 * 1024);
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    for _ in 0..(320 * 1024 / 8) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        base_data.extend_from_slice(&seed.to_le_bytes());
+    }
+    let f_bin = ws.join("weights.bin");
+    fs::write(&f_bin, &base_data).unwrap();
+
+    // Первый снимок должен сам зачистить устаревший repo.lock и пройти успешно
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&f_bin).status().unwrap().success());
+
+    // 3. Вставляем 7 байт в самое начало файла (сдвиг всех смещений) и делаем второй снимок
+    let mut shifted = b"HDR_V2_".to_vec();
+    shifted.extend_from_slice(&base_data);
+    fs::write(&f_bin, &shifted).unwrap();
+
+    let out2 = Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&f_bin).output().unwrap();
+    assert!(out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.contains("patch: 1"), "Expected LSH to match shifted chunk and emit PATCH, got: {}", stderr2);
+
+    // 4. Проверяем потоковое восстановление и точное совпадение SHA-256
+    let restored_bin = ws.join("restored_weights.bin");
+    assert!(Command::new(bin).arg("--repo").arg(&repo).args(["checkout", "HEAD"]).arg(&restored_bin).status().unwrap().success());
+    assert_eq!(fs::read(&restored_bin).unwrap(), shifted);
+
+    let _ = fs::remove_dir_all(&ws);
+}

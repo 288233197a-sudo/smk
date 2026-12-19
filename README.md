@@ -71,7 +71,7 @@ MIT OR Apache-2.0
 ## v0.3.0 Architecture & Features
 
 * **Merkle DAG:** Directories are stored as SHA-256 content-addressed trees (`TreeNode` -> `FileNode` -> `ChunkList`) for `O(log N)` subtree diffing.
-* **LSH-Indexed Adaptive PATCH:** 4-band locality-sensitive hashing finds similar base chunks in `O(1)` time and weighs delta size against reconstruction CPU cost.
+* **4-Band Sketch-Indexed Adaptive PATCH:** 4-band similarity sketch indexing finds similar base chunks in `O(1)` time and weighs delta size against reconstruction CPU cost.
 * **Crash-Safe WAL & Repo Locking:** Write-Ahead Logging with `fsync` + atomic `rename` metadata updates, exclusive `repo.lock`, and automatic tail truncation on dirty startup.
 * **Parallel & Resumable Sync:** Multi-worker `smk pull --jobs N` with per-chunk `SHA-256` verification and immediate index persistence.
 * **Virtual Filesystem (`smk read` & `smk mount`):** Read arbitrary byte ranges (`--offset` / `--len`) or mount any revision as a local WebDAV/HTTP-Range drive.
@@ -85,3 +85,4 @@ MIT OR Apache-2.0
 * **Parallel & Resumable Sync:** Multi-worker `smk pull --jobs N` with per-chunk `SHA-256` verification and atomic batched index persistence.
 * **Virtual Filesystem (`smk read` & `smk mount`):** Read arbitrary byte ranges (`--offset` / `--len`) or mount any revision as a multi-threaded local WebDAV/HTTP-Range drive.
 * **Storage Analytics, Timeline & Artifact Registry (`smk stats` / `smk web`):** Cached `O(1)` deduplication analytics, interactive epoch timelines, and direct artifact downloads via `/artifacts/<tag>`.
+
