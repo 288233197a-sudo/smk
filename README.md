@@ -1,0 +1,68 @@
+# smk
+
+**Zero-copy streaming content-addressable version control without working trees.**
+
+Built in Rust for AI models, large datasets, and Unix pipe-first workflows where traditional Git duplicates storage or requires full disk checkouts.
+
+## Why smk?
+
+* **No Working Tree Required (`O(1)` RAM):** Stream any epoch directly to `stdout` (`smk stream | ...`) or materialize files/directories on demand (`smk checkout`).
+* **Content-Defined Chunking (FastCDC):** Rolling 64-bit Gear Hash splits streams into 16 KB – 256 KB blocks. Inserting bytes at the beginning of a file does not break deduplication for the rest of the stream.
+* **Inline Binary Deltas (`PATCH`):** Similar base chunks are matched via content-dependent 64-bit sketches and stored as compact inline patches inside `.smask` with zero new bytes written to `cas.pack`.
+* **Zero-Copy `mmap` Assembly:** Reconstructs streams directly from memory-mapped `cas.pack` segments with end-to-end `SHA-256` and `BLAKE3` integrity verification.
+* **Zero-CAS Diff & Rebase:** Compare epochs or rebase epoch ancestry instantly by inspecting `.smask` metadata without touching payload blocks.
+* **Built-in Lightweight Web UI & SSH Sync:** Includes a zero-dependency local web interface (`smk web`) and daemonless `push` / `pull` over standard SSH.
+
+## Architecture
+
+```text
+stdin / file / dir ──► FastCDC (Gear Hash) ──► SHA-256 Deduplication ──► cas.pack (append-only)
+                                                       │
+                                                       ▼
+O(1) RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLAKE3-sealed)
+```
+
+## Benchmark Example (5.24 MB Binary + 5-Byte Prefix Insertion)
+
+| Metric | Git | smk |
+| :--- | :--- | :--- |
+| **New CAS storage written** | ~5.24 MB (full blob copy) | **0 bytes** (`13 B` inline `PATCH`) |
+| **Metadata / Manifest size** | Pack index overhead | **3.19 KB** (`.smask`) |
+| **Checkout / Stream RAM** | Scales with blob size | **O(1) constant memory** |
+
+## Quick Start
+
+```bash
+# Install from source
+cargo install --path .
+
+# Initialize a CAS repository
+smk init
+
+# Snapshot a directory, file, or stdin stream
+smk snap ./src -m "initial snapshot"
+cat weights.safetensors | smk snap -m "base weights"
+
+# Branching, tagging, and history
+smk branch exp-quant -s
+smk snap ./weights_int8.bin -m "int8 quantization"
+smk tag v1.0-prod
+smk log
+
+# Instant metadata-only diff (Zero-CAS read)
+smk diff main exp-quant
+
+# Stream directly into another process or materialize to disk
+smk stream v1.0-prod > restored.bin
+smk checkout main ./restored_src
+
+# Start built-in web UI (uses ~4 MB RAM)
+smk web --port 8090
+
+# Sync missing chunks over SSH
+smk push user@server:/srv/project.smk HEAD
+```
+
+## License
+
+MIT OR Apache-2.0
