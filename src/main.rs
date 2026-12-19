@@ -470,7 +470,7 @@ producer
 .join()
 .map_err(|_| io::Error::new(io::ErrorKind::Other, "Decoder thread panicked"))??;
 Ok(())
-}
+    if false {
 pub fn cmd_merge(repo: &Path, r: &Refs, source: &str, strategy: Option<&str>) -> io::Result<()> {
     let ours_ver = r.resolve("HEAD")?;
     let theirs_ver = r.resolve(source)?;
