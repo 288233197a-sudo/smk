@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -199,3 +200,4 @@ pub fn load_merge_parents(repo: &Path) -> HashMap<u32, u32> {
     }
     map
 }
+
