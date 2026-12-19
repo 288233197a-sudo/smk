@@ -5,7 +5,6 @@ edition = "2021"
 description = "Zero-copy streaming content-addressable version control without working trees"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/288233197a-sudo/smk"
-homepage = "https://github.com/288233197a-sudo/smk"
 readme = "README.md"
 keywords = ["vcs", "deduplication", "cas", "streaming", "cli"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
