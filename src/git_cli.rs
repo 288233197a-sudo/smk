@@ -249,7 +249,7 @@ pub fn ls_tree(repo: &Path, rev: &str, recursive: bool) -> io::Result<()> {
 }
 
 pub fn cat_file(repo: &Path, rev: &str, path: &str, offset: u64, len: Option<u64>) -> io::Result<()> {
-    let (_mmap, _index, root_hash) = load_dag_root(repo, rev)?;
-    dag::read_virtual_file(repo, &root_hash, path, offset, len, &mut io::stdout().lock())?;
+    let (mmap, index, root_hash) = load_dag_root(repo, rev)?;
+    dag::read_virtual_file_from(&mmap, &index, &root_hash, path, offset, len, &mut io::stdout().lock())?;
     Ok(())
 }
