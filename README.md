@@ -63,11 +63,30 @@ smk web --port 8090
 smk push user@server:/srv/project.smk HEAD
 ```
 
+
+## Git-style command surface (26.4.13)
+
+SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
+
+```bash
+smk status                 # compare the current directory with HEAD
+smk status --short         # compact status
+smk commit ./src -m "..."  # commit is an alias for a streamed snapshot
+smk switch feature         # switch branch
+smk switch -c feature-x   # create and switch
+smk show HEAD              # show epoch metadata
+smk rev-parse HEAD         # resolve a ref to an SMK epoch
+smk ls-tree HEAD -r        # list the Merkle tree
+smk cat-file HEAD README.md # stream one virtual file
+```
+
+Unlike Git, SMK does not require a staging index or a materialized working tree. `commit` is a direct snapshot alias; the repository's canonical history remains immutable CAS epochs. Commands that inspect file content stream through the Merkle DAG and do not materialize whole files in RAM.
+
 ## License
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.12)
+## Highlights (v26.4.13)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
 * **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
@@ -81,7 +100,7 @@ MIT OR Apache-2.0
 
 
 
-## Real-World Benchmark vs Git (v26.4.12, Windows Release Build)
+## Real-World Benchmark vs Git (v26.4.13, Windows Release Build)
 
 | Workload | Metric | Git | **smk** | Advantage |
 | :--- | :--- | :--- | :--- | :--- |
