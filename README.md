@@ -33,8 +33,8 @@ O(1) payload RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLA
 ## Quick Start
 
 ```bash
-# Install from source
-cargo install smk-vcs
+# Install from GitHub
+cargo install --git https://github.com/288233197a-sudo/smk
 
 # Initialize a CAS repository
 smk init
@@ -102,7 +102,6 @@ MIT OR Apache-2.0
 * **Crash-Safe WAL v4 & RepoLock:** Atomic `MoveFileExW` writes, directory `fsync`, full metadata rollback (`cas.idx`, `refs.tsv`, `parents.tsv`, `federation_state.tsv`), and PID-aware lock cleanup.
 * **Parallel Sync & Federation:** Multi-worker SSH transfers (`smk pull --jobs`) and resilient multi-repo pools (`smk federate`).
 * **Virtual FS & Analytics:** WebDAV range mount (`smk mount`), byte-range reads (`smk read`), cached O(1) stats, and built-in web UI.
-
 
 
 
