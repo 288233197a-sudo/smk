@@ -537,24 +537,44 @@ pub fn parse_file_node(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, hash: &
     Ok((total_size, chunks))
 }
 
-fn materialize_dag_chunk(mmap: &Mmap, index: &HashMap<[u8; 32], CasEntry>, cref: &DagChunkRef, patch_buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
-    match cref {
-        DagChunkRef::Full { hash, .. } => {
-            let data = read_cas_decoded(mmap, index, hash, "Data chunk missing")?;
-            if Sha256::digest(&data).as_slice() != hash {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Data chunk SHA-256 mismatch"));
+fn write_dag_chunk<W: Write>(
+    mmap: &Mmap,
+    index: &HashMap<[u8; 32], CasEntry>,
+    cref: &DagChunkRef,
+    patch_buf: &mut Vec<u8>,
+    out: &mut W,
+    offset: usize,
+    len: usize,
+) -> io::Result<()> {
+    let (base_hash, expected_len) = match cref {
+        DagChunkRef::Full { hash, len } => (hash, *len as usize),
+        DagChunkRef::Patch { base_hash, orig_len, .. } => (base_hash, *orig_len as usize),
+    };
+    let entry = index.get(base_hash)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CAS chunk missing"))?;
+    let result = crate::with_cas_verified(mmap, *entry, base_hash, |base_data| {
+        let data: &[u8] = match cref {
+            DagChunkRef::Full { .. } => base_data,
+            DagChunkRef::Patch { delta, .. } => {
+                apply_delta(base_data, delta, patch_buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                patch_buf.as_slice()
             }
-            Ok(data)
+        };
+        if data.len() != expected_len {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "DAG chunk length mismatch"));
         }
-        DagChunkRef::Patch { base_hash, delta, .. } => {
-            let base_data = read_cas_decoded(mmap, index, base_hash, "Base chunk for PATCH missing")?;
-            if Sha256::digest(&base_data).as_slice() != base_hash {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Base chunk SHA-256 mismatch"));
-            }
-            apply_delta(&base_data, delta, patch_buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Ok(patch_buf.clone())
+        let end = offset.checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DAG chunk range overflow"))?;
+        if end > data.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DAG chunk range exceeds payload"));
         }
+        out.write_all(&data[offset..end])
+    })?;
+    if result.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "DAG CAS chunk missing or failed integrity verification"));
     }
+    Ok(())
 }
 pub fn checkout_dag(repo: &Path, root_hash: &[u8; 32], target_dir: &Path) -> io::Result<()> {
 let index = crate::load_index(repo)?;
@@ -574,8 +594,11 @@ checkout_tree_rec(mmap, index, &item.hash, &full)?;
 let (_, chunks) = parse_file_node(mmap, index, &item.hash)?;
 let mut out = BufWriter::new(File::create(&full)?);
 for cref in &chunks {
-let data = materialize_dag_chunk(mmap, index, cref, &mut patch_buf)?;
-out.write_all(&data)?;
+let chunk_len = match cref {
+DagChunkRef::Full { len, .. } => *len as usize,
+DagChunkRef::Patch { orig_len, .. } => *orig_len as usize,
+};
+write_dag_chunk(mmap, index, cref, &mut patch_buf, &mut out, 0, chunk_len)?;
 }
 out.flush()?;
 }
@@ -631,11 +654,10 @@ continue;
 if rem_to_read == 0 {
 break;
 }
-let data = materialize_dag_chunk(&mmap, &index, &cref, &mut patch_buf)?;
 let start_in_chunk = offset.saturating_sub(pos) as usize;
-let avail = data.len() - start_in_chunk;
+let avail = (clen as usize).saturating_sub(start_in_chunk);
 let take = (avail as u64).min(rem_to_read) as usize;
-out.write_all(&data[start_in_chunk..start_in_chunk + take])?;
+write_dag_chunk(&mmap, &index, cref, &mut patch_buf, out, start_in_chunk, take)?;
 written += take as u64;
 rem_to_read -= take as u64;
 pos = c_end;
