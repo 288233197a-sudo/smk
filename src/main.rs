@@ -1,4 +1,5 @@
 mod fed;
+mod git_cli;
 mod vfs;
 mod stats;
 mod tx;
@@ -31,7 +32,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.12",
+    version = "26.4.13",
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -44,6 +45,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Init,
+    #[command(alias = "commit")]
     Snap {
         input: Option<PathBuf>,
         #[arg(short, long, default_value = "snapshot")]
@@ -83,6 +85,36 @@ enum Commands {
         rev: Option<String>,
     },
     Log,
+    Status {
+        #[arg(short, long)]
+        short: bool,
+    },
+    Switch {
+        branch: String,
+        #[arg(short = 'c', long)]
+        create: bool,
+    },
+    Show {
+        #[arg(default_value = "HEAD")]
+        rev: String,
+    },
+    RevParse {
+        rev: String,
+    },
+    LsTree {
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        #[arg(short, long)]
+        recursive: bool,
+    },
+    CatFile {
+        rev: String,
+        path: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long)]
+        len: Option<u64>,
+    },
     Stats,
     Read {
         rev: String,
@@ -241,6 +273,35 @@ pub fn read_cas_verified(mmap: &Mmap, entry: CasEntry, expected_hash: &[u8; 32])
         return Err(io::Error::new(io::ErrorKind::InvalidData, "CAS object SHA-256 mismatch"));
     }
     Ok(decoded)
+}
+
+/// Runs a consumer directly on a verified mmap slice for uncompressed CAS objects.
+/// Compressed objects use one bounded decoded buffer. None means missing/corrupt data.
+pub fn with_cas_verified<T>(
+    mmap: &Mmap,
+    entry: CasEntry,
+    expected_hash: &[u8; 32],
+    consume: impl FnOnce(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let raw = match slice_entry(mmap, entry) {
+        Ok(raw) => raw,
+        Err(_) => return Ok(None),
+    };
+    if (entry.len & COMPRESSED_FLAG) != 0 {
+        let decoded = match decode_cas_bytes(raw, true) {
+            Ok(data) => data,
+            Err(_) => return Ok(None),
+        };
+        if Sha256::digest(&decoded).as_slice() != expected_hash {
+            return Ok(None);
+        }
+        Ok(Some(consume(&decoded)?))
+    } else {
+        if Sha256::digest(raw).as_slice() != expected_hash {
+            return Ok(None);
+        }
+        Ok(Some(consume(raw)?))
+    }
 }
 pub fn load_index(repo: &Path) -> io::Result<HashMap<[u8; 32], CasEntry>> {
     let mut map = HashMap::new();
@@ -505,22 +566,32 @@ pub fn stream_to_writer<W: Write>(repo: &Path, version: u32, writer: &mut W) -> 
             Inst::Keep(d_idx) => {
                 let (h, entry) = smask.dict.get(*d_idx as usize)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Dict index out of bounds"))?;
-                let verified = match mmap.as_ref().and_then(|mm| read_cas_verified(mm, *entry, h).ok()) {
-                    Some(data) => data,
-                    None => crate::fed::fetch_federated_chunk(repo, h)?,
+                let local = match mmap.as_ref() {
+                    Some(mm) => with_cas_verified(mm, *entry, h, |data| out.write_all(data))?,
+                    None => None,
                 };
-                out.write_all(&verified)?;
+                if local.is_none() {
+                    let data = crate::fed::fetch_federated_chunk(repo, h)?;
+                    out.write_all(&data)?;
+                }
             }
             Inst::Patch { base_idx, delta } => {
                 let (base_h, entry) = smask.dict.get(*base_idx as usize)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Base dict index out of bounds"))?;
-                let base_data = match mmap.as_ref().and_then(|mm| read_cas_verified(mm, *entry, base_h).ok()) {
-                    Some(data) => data,
-                    None => crate::fed::fetch_federated_chunk(repo, base_h)?,
+                let local = match mmap.as_ref() {
+                    Some(mm) => with_cas_verified(mm, *entry, base_h, |base_data| {
+                        apply_delta(base_data, delta, &mut patch_buf)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        out.write_all(&patch_buf)
+                    })?,
+                    None => None,
                 };
-                apply_delta(&base_data, delta, &mut patch_buf)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                out.write_all(&patch_buf)?;
+                if local.is_none() {
+                    let base_data = crate::fed::fetch_federated_chunk(repo, base_h)?;
+                    apply_delta(&base_data, delta, &mut patch_buf)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    out.write_all(&patch_buf)?;
+                }
             }
         }
     }
@@ -1008,6 +1079,12 @@ Commands::Diff { rev1, rev2 } => cmd_diff(&cli.repo, r.resolve(&rev1)?, r.resolv
 Commands::Branch { name, switch } => refs::cmd_branch(&cli.repo, name, switch),
 Commands::Tag { name, rev } => refs::cmd_tag(&cli.repo, name, rev),
 Commands::Log => refs::cmd_log(&cli.repo),
+Commands::Status { short } => git_cli::status(&cli.repo, short),
+Commands::Switch { branch, create } => git_cli::switch(&cli.repo, &branch, create),
+Commands::Show { rev } => git_cli::show(&cli.repo, &rev),
+Commands::RevParse { rev } => git_cli::rev_parse(&cli.repo, &rev),
+Commands::LsTree { rev, recursive } => git_cli::ls_tree(&cli.repo, &rev, recursive),
+Commands::CatFile { rev, path, offset, len } => git_cli::cat_file(&cli.repo, &rev, &path, offset, len),
 Commands::Gc => cmd_gc(&cli.repo),
 Commands::ImportGit { git_repo } => cmd_import_git(&cli.repo, &git_repo),
 Commands::Push { remote, rev } => net::cmd_push(&cli.repo, &remote, r.resolve(&rev)?),
