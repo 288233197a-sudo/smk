@@ -168,7 +168,7 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let untracked: Vec<String> = work.into_iter().filter(|p| !tracked.contains_key(p)).collect();
 
     if modified.is_empty() && deleted.is_empty() && untracked.is_empty() {
-        println!("nothing to commit, working tree clean");
+        if !short { println!("nothing to commit, working tree clean"); }
         return Ok(());
     }
     if !modified.is_empty() {
