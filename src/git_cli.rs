@@ -104,6 +104,8 @@ fn scan_worktree(root: &Path, repo_abs: &Path, prefix: &str, files: &mut BTreeSe
         }
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
+            let rel = if prefix.is_empty() { name } else { format!("{}/{}", prefix, name) };
+            files.insert(rel);
             continue;
         }
         if meta.is_dir() {
@@ -119,16 +121,18 @@ fn scan_worktree(root: &Path, repo_abs: &Path, prefix: &str, files: &mut BTreeSe
 
 pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let refs = Refs::load(repo)?;
-    println!("On branch {}", refs.head);
+    if !short {
+        println!("On branch {}", refs.head);
+    }
     let head = refs.branches.get(&refs.head).copied().unwrap_or(0);
     if head == 0 {
-        println!("No commits yet");
+        if !short { println!("No commits yet"); }
         let cwd = std::env::current_dir()?;
         let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut work = BTreeSet::new();
         scan_worktree(&cwd, &repo_abs, "", &mut work)?;
         if !work.is_empty() {
-            println!("Untracked files:");
+            if !short { println!("Untracked files:"); }
             for p in work {
                 if short { println!("?? {}", p); } else { println!("  {}", p); }
             }
@@ -136,7 +140,7 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
         return Ok(());
     }
 
-    println!("HEAD -> v{}", head);
+    if !short { println!("HEAD -> v{}", head); }
     let (mmap, index, root_hash) = load_dag_root(repo, "HEAD")?;
     let mut tracked = BTreeMap::new();
     collect_files(&mmap, &index, &root_hash, "", &mut tracked)?;
@@ -168,15 +172,15 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
         return Ok(());
     }
     if !modified.is_empty() {
-        println!("Modified files:");
+        if !short { println!("Changes not staged for commit:"); }
         for p in modified { if short { println!(" M {}", p); } else { println!("  modified: {}", p); } }
     }
     if !deleted.is_empty() {
-        println!("Deleted files:");
+        if !short { println!("Changes not staged for commit:"); }
         for p in deleted { if short { println!(" D {}", p); } else { println!("  deleted: {}", p); } }
     }
     if !untracked.is_empty() {
-        println!("Untracked files:");
+        if !short { println!("Untracked files:"); }
         for p in untracked { if short { println!("?? {}", p); } else { println!("  {}", p); } }
     }
     Ok(())
