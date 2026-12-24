@@ -73,6 +73,8 @@ smk status                 # compare the current directory with HEAD
 smk add README.md src/      # stage selected paths into the content-addressed index
 smk status --short         # staged + unstaged porcelain-like status
 smk reset README.md        # unstage a path (no args clears the index)
+smk restore README.md      # restore working file from index, or HEAD
+smk restore --staged README.md # reset staged content to HEAD
 smk rm old-file.txt        # stage a deletion and remove the working file
 smk commit -m "message"    # commit only staged content; unstaged edits remain
 smk status --porcelain      # stable machine-readable status
