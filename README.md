@@ -64,6 +64,17 @@ smk push user@server:/srv/project.smk HEAD
 ```
 
 
+## Download a Prebuilt Binary (No Rust/Cargo Required)
+
+You do not need to install Rust or Cargo to use SMK. Download a ready-to-run binary for your operating system and CPU architecture from the [GitHub Releases](https://github.com/288233197a-sudo/smk/releases) page.
+
+1. Open [SMK Releases](https://github.com/288233197a-sudo/smk/releases).
+2. Select the latest release.
+3. Download the asset that matches your OS and architecture.
+4. Extract the archive if necessary, then run the `smk` executable (or add its directory to your `PATH`).
+
+Use the Cargo installation below only if you prefer to build SMK from source.
+
 ## Git-style command surface (26.4.13)
 
 SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
