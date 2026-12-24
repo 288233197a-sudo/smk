@@ -121,16 +121,26 @@ fn scan_worktree(root: &Path, repo_abs: &Path, prefix: &str, files: &mut BTreeSe
 
 pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let refs = Refs::load(repo)?;
+    let staged = crate::staging::status_entries(repo)?;
+    let staged_map: HashMap<String, bool> = staged.iter().cloned().collect();
     if !short {
         println!("On branch {}", refs.head);
     }
     let head = refs.branches.get(&refs.head).copied().unwrap_or(0);
     if head == 0 {
         if !short { println!("No commits yet"); }
+        if !staged.is_empty() {
+            if !short { println!("Changes to be committed:"); }
+            for (path, is_file) in &staged {
+                let code = if *is_file { "A " } else { "D " };
+                if short { println!("{}{}", code, path); } else { println!("  staged: {}", path); }
+            }
+        }
         let cwd = std::env::current_dir()?;
         let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut work = BTreeSet::new();
         scan_worktree(&cwd, &repo_abs, "", &mut work)?;
+        work.retain(|p| !staged_map.get(p).copied().unwrap_or(false));
         if !work.is_empty() {
             if !short { println!("Untracked files:"); }
             for p in work {
@@ -145,6 +155,18 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let mut tracked = BTreeMap::new();
     collect_files(&mmap, &index, &root_hash, "", &mut tracked)?;
 
+    if !staged.is_empty() {
+        if !short { println!("Changes to be committed:"); }
+        for (path, is_file) in &staged {
+            let code = match (*is_file, tracked.contains_key(path)) {
+                (true, true) => "M ",
+                (true, false) => "A ",
+                (false, _) => "D ",
+            };
+            if short { println!("{}{}", code, path); } else { println!("  staged: {}{}", path, if code == "A " { " (new file)" } else if code == "D " { " (deleted)" } else { " (modified)" }); }
+        }
+    }
+
     let cwd = std::env::current_dir()?;
     let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut work = BTreeSet::new();
@@ -154,6 +176,21 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let mut deleted = Vec::new();
     for (rel, _size) in &tracked {
         let path = cwd.join(rel);
+        if let Some(is_staged_file) = staged_map.get(rel) {
+            if *is_staged_file {
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        if !crate::staging::matches_working(repo, rel, &path)? { modified.push(rel.clone()); }
+                    }
+                    Ok(_) => modified.push(rel.clone()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => deleted.push(rel.clone()),
+                    Err(err) => return Err(err),
+                }
+            } else if path.exists() {
+                modified.push(rel.clone());
+            }
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => {
                 if !file_matches_snapshot(&mmap, &index, &root_hash, rel, &path)? {
@@ -165,9 +202,9 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
             Err(err) => return Err(err),
         }
     }
-    let untracked: Vec<String> = work.into_iter().filter(|p| !tracked.contains_key(p)).collect();
+    let untracked: Vec<String> = work.into_iter().filter(|p| !tracked.contains_key(p) && !staged_map.get(p).copied().unwrap_or(false)).collect();
 
-    if modified.is_empty() && deleted.is_empty() && untracked.is_empty() {
+    if modified.is_empty() && deleted.is_empty() && untracked.is_empty() && staged.is_empty() {
         if !short { println!("nothing to commit, working tree clean"); }
         return Ok(());
     }
