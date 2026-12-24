@@ -170,9 +170,8 @@ fn copy_verified_object(repo: &Path, hash: &str, target: &Path) -> io::Result<()
             let _ = fs::remove_file(&temp);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Cannot replace a directory with a staged file"));
         }
-        fs::remove_file(target)?;
     }
-    fs::rename(temp, target)
+    crate::tx::atomic_replace(&temp, target)
 }
 
 fn read_head_file(repo: &Path, head: u32, rel: &str) -> io::Result<Vec<u8>> {
