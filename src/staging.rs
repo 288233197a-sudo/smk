@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +101,62 @@ fn store_object(repo: &Path, rel: &str, bytes: &[u8]) -> io::Result<Entry> {
     Ok(Entry { path: rel.to_string(), object: Some(hash) })
 }
 
+fn store_file(repo: &Path, rel: &str, source: &Path) -> io::Result<Entry> {
+    fs::create_dir_all(objects_dir(repo))?;
+    let mut input = File::open(source)?;
+    let temp = objects_dir(repo).join(format!(".stage-{}-{}.tmp", std::process::id(), rel.len()));
+    let mut output = File::create(&temp)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 { break; }
+        hasher.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+    }
+    output.sync_all()?;
+    drop(output);
+    let hash = encode_hex(&hasher.finalize());
+    let object = objects_dir(repo).join(&hash);
+    if object.exists() {
+        fs::remove_file(&temp)?;
+    } else {
+        fs::rename(&temp, &object)?;
+    }
+    Ok(Entry { path: rel.to_string(), object: Some(hash) })
+}
+
+fn copy_verified_object(repo: &Path, hash: &str, target: &Path) -> io::Result<()> {
+    let source = objects_dir(repo).join(hash);
+    let mut input = File::open(source)?;
+    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp = target.with_file_name(format!(".{}.smk-{}-tmp", file_name, std::process::id()));
+    let mut output = File::create(&temp)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 { break; }
+        hasher.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+    }
+    output.sync_all()?;
+    drop(output);
+    if encode_hex(&hasher.finalize()) != hash {
+        let _ = fs::remove_file(&temp);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Staged object hash mismatch"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.is_dir() {
+            let _ = fs::remove_file(&temp);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Cannot replace a directory with a staged file"));
+        }
+        fs::remove_file(target)?;
+    }
+    fs::rename(temp, target)
+}
+
 fn read_head_file(repo: &Path, head: u32, rel: &str) -> io::Result<Vec<u8>> {
     let mut descriptor = Vec::new();
     crate::stream_to_writer(repo, head, &mut descriptor)?;
@@ -134,8 +190,7 @@ fn stage_file(repo: &Path, cwd: &Path, path: &Path, entries: &mut BTreeMap<Strin
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Not a regular file: {}", rel)));
     }
-    let bytes = fs::read(&full)?;
-    entries.insert(rel.clone(), store_object(repo, &rel, &bytes)?);
+    entries.insert(rel.clone(), store_file(repo, &rel, &full)?);
     Ok(())
 }
 
@@ -216,13 +271,8 @@ fn apply_staged(repo: &Path, root: &Path, entries: &BTreeMap<String, Entry>) -> 
         }
         match &entry.object {
             Some(hash) => {
-                let source = objects_dir(repo).join(hash);
-                let bytes = fs::read(&source)?;
-                if encode_hex(&Sha256::digest(&bytes)) != *hash {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Staged object hash mismatch: {}", entry.path)));
-                }
-                if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-                fs::write(target, bytes)?;
+                copy_verified_object(repo, hash, &target)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", entry.path, e)))?;
             }
             None => {
                 match fs::remove_file(&target) {
