@@ -17,9 +17,11 @@ fn is_smk_pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         let comm = PathBuf::from(format!("/proc/{}/comm", pid));
-        fs::read_to_string(comm)
-            .map(|name| name.trim().to_ascii_lowercase().contains("smk"))
-            .unwrap_or(false)
+        match fs::read_to_string(comm) {
+            Ok(name) => name.trim().to_ascii_lowercase().contains("smk"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -224,7 +226,10 @@ pub fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Atomic-replace path has no file name")
         })?;
-        let parent = path.parent().unwrap_or_else(|| Path::new(".")).canonicalize()?;
+        let parent = path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
         Ok(parent.join(name))
     }
 
