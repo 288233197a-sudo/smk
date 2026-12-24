@@ -363,7 +363,7 @@ fn build_tree_node<W: Write>(
     for entry in dir_entries {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy().into_owned();
-        if name == ".smk" || name == ".git" || name == "target" {
+        if name == ".smk" || name == ".git" {
             continue;
         }
         let path = entry.path();
@@ -605,21 +605,20 @@ out.flush()?;
 }
 Ok(())
 }
-pub fn read_virtual_file<W: Write>(
-repo: &Path,
+pub fn read_virtual_file_from<W: Write>(
+mmap: &Mmap,
+index: &HashMap<[u8; 32], CasEntry>,
 root_hash: &[u8; 32],
 rel_file: &str,
 offset: u64,
 max_len: Option<u64>,
 out: &mut W,
 ) -> io::Result<u64> {
-let index = crate::load_index(repo)?;
-let mmap = crate::map_pack(repo)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
 let clean = sanitize_rel_path(rel_file)?;
 let mut cur_hash = *root_hash;
 let parts: Vec<String> = clean.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
 for (i, part) in parts.iter().enumerate() {
-let entries = parse_tree_node(&mmap, &index, &cur_hash)?;
+let entries = parse_tree_node(mmap, index, &cur_hash)?;
 let entry = entries
 .into_iter()
 .find(|e| &e.name == part)
@@ -633,7 +632,7 @@ cur_hash = entry.hash;
 if entry.is_dir {
 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Target is a directory: {}", rel_file)));
 }
-let (total_size, chunks) = parse_file_node(&mmap, &index, &entry.hash)?;
+let (total_size, chunks) = parse_file_node(mmap, index, &entry.hash)?;
 if offset >= total_size {
 return Ok(0);
 }
@@ -657,7 +656,7 @@ break;
 let start_in_chunk = offset.saturating_sub(pos) as usize;
 let avail = (clen as usize).saturating_sub(start_in_chunk);
 let take = (avail as u64).min(rem_to_read) as usize;
-write_dag_chunk(&mmap, &index, cref, &mut patch_buf, out, start_in_chunk, take)?;
+write_dag_chunk(mmap, index, cref, &mut patch_buf, out, start_in_chunk, take)?;
 written += take as u64;
 rem_to_read -= take as u64;
 pos = c_end;
@@ -667,6 +666,18 @@ return Ok(written);
 }
 }
 Ok(0)
+}
+pub fn read_virtual_file<W: Write>(
+repo: &Path,
+root_hash: &[u8; 32],
+rel_file: &str,
+offset: u64,
+max_len: Option<u64>,
+out: &mut W,
+) -> io::Result<u64> {
+let index = crate::load_index(repo)?;
+let mmap = crate::map_pack(repo)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Empty cas.pack"))?;
+read_virtual_file_from(&mmap, &index, root_hash, rel_file, offset, max_len, out)
 }
 pub struct DagDiffStats {
 pub added: Vec<String>,
