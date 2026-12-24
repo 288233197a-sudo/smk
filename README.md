@@ -70,7 +70,10 @@ SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
 
 ```bash
 smk status                 # compare the current directory with HEAD
-smk status --short         # compact status
+smk status --short         # Git-style porcelain status
+smk status --porcelain      # stable machine-readable status
+smk log --oneline -n 10     # compact, limited history
+smk diff v1 v2 --name-status # A/M/D file list between DAG snapshots
 smk commit ./src -m "..."  # commit is an alias for a streamed snapshot
 smk switch feature         # switch branch
 smk switch -c feature-x   # create and switch
