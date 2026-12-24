@@ -430,3 +430,32 @@ pub fn restore(repo: &Path, paths: &[PathBuf], staged: bool) -> io::Result<()> {
     if staged { save(&repo_abs, &entries)?; }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absolute_paths_through_var_alias_match_canonical_working_directory() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("smk-path-alias-{}-{}", std::process::id(), stamp));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, b"path alias").unwrap();
+
+        let cwd = project.canonicalize().unwrap();
+        let canonical_file = file.canonicalize().unwrap();
+        let alias_file = if let Ok(relative) = canonical_file.strip_prefix("/private/var") {
+            Path::new("/var").join(relative)
+        } else {
+            canonical_file
+        };
+
+        assert_eq!(normalize_path(&alias_file, &cwd).unwrap(), "file.txt");
+        let _ = fs::remove_dir_all(root);
+    }
+}
