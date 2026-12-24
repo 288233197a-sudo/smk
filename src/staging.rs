@@ -229,3 +229,40 @@ pub fn commit(repo: &Path, message: &str) -> io::Result<u32> {
     eprintln!("[smk] committed staged snapshot v{} ({} paths)", version, entries.len());
     Ok(version)
 }
+
+
+pub fn status_entries(repo: &Path) -> io::Result<Vec<(String, bool)>> {
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    Ok(load(&repo_abs)?.values().map(|e| (e.path.clone(), e.object.is_some())).collect())
+}
+
+pub fn matches_working(repo: &Path, rel: &str, working: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let entries = load(&repo_abs)?;
+    let entry = match entries.get(rel) {
+        Some(e) => e,
+        None => return Ok(false),
+    };
+    let hash = match &entry.object {
+        Some(h) => h,
+        None => return Ok(false),
+    };
+    let staged = File::open(objects_dir(&repo_abs).join(hash))?;
+    let mut current = File::open(working)?;
+    if staged.metadata()?.len() != current.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = io::BufReader::new(staged);
+    let mut b = io::BufReader::new(current);
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = a.read(&mut ba)?;
+        let nb = b.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 { return Ok(true); }
+    }
+}
