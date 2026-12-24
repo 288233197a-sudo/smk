@@ -404,3 +404,58 @@ fs::remove_file(&wal_path)?;
 sync_dir(repo)?;
 Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("smk-atomic-replace-{}-{}", std::process::id(), stamp));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn atomic_replace_replaces_file_and_rejects_directory() {
+        let dir = test_dir();
+        let source = dir.join("source.tmp");
+        let target = dir.join("target");
+        fs::write(&source, b"new contents").unwrap();
+        fs::write(&target, b"old contents").unwrap();
+
+        atomic_replace(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new contents");
+        assert!(!source.exists());
+
+        let directory = dir.join("directory");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&source, b"must not replace a directory").unwrap();
+        let error = atomic_replace(&source, &directory).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(directory.is_dir());
+        assert_eq!(fs::read(&source).unwrap(), b"must not replace a directory");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_replace_normalizes_trailing_separator() {
+        let dir = test_dir();
+        let source = dir.join("source.tmp");
+        let target = dir.join("target");
+        fs::write(&source, b"replacement").unwrap();
+        fs::write(&target, b"original").unwrap();
+
+        let target_with_separator = PathBuf::from(format!("{}/", target.display()));
+        atomic_replace(&source, &target_with_separator).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
