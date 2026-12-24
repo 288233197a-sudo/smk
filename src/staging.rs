@@ -1,0 +1,231 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+struct Entry {
+    path: String,
+    object: Option<String>,
+}
+
+fn index_path(repo: &Path) -> PathBuf {
+    repo.join("index.tsv")
+}
+
+fn objects_dir(repo: &Path) -> PathBuf {
+    repo.join("index-objects")
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes { out.push_str(&format!("{:02x}", b)); }
+    out
+}
+
+fn decode_hex(s: &str) -> io::Result<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid staged path encoding"));
+    }
+    (0..s.len()).step_by(2).map(|i| {
+        u8::from_str_radix(&s[i..i + 2], 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid staged path encoding"))
+    }).collect()
+}
+
+fn load(repo: &Path) -> io::Result<BTreeMap<String, Entry>> {
+    let mut entries = BTreeMap::new();
+    let path = index_path(repo);
+    if !path.exists() { return Ok(entries); }
+    for line in fs::read_to_string(path)?.lines() {
+        let mut parts = line.split('\t');
+        let encoded = parts.next().unwrap_or("");
+        let object = parts.next().unwrap_or("");
+        if parts.next().is_some() { continue; }
+        let rel = String::from_utf8(decode_hex(encoded)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Staged path is not UTF-8"))?;
+        let object = if object == "-" { None } else if object.len() == 64 { Some(object.to_string()) } else { continue };
+        entries.insert(rel.clone(), Entry { path: rel, object });
+    }
+    Ok(entries)
+}
+
+fn save(repo: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<()> {
+    let mut out = String::new();
+    for entry in entries.values() {
+        out.push_str(&encode_hex(entry.path.as_bytes()));
+        out.push('\t');
+        out.push_str(entry.object.as_deref().unwrap_or("-"));
+        out.push('\n');
+    }
+    crate::tx::atomic_write(&index_path(repo), out.as_bytes())
+}
+
+fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
+    let rel = if path.is_absolute() {
+        path.strip_prefix(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
+    } else { path };
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Staged paths cannot contain '..' or absolute prefixes")),
+        }
+    }
+    if parts.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "A file or directory path is required")); }
+    let normalized = parts.join("/");
+    if normalized.contains(['\t', '\n', '\r']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Paths containing tabs or newlines are not supported"));
+    }
+    Ok(normalized)
+}
+
+fn stage_file(repo: &Path, cwd: &Path, path: &Path, entries: &mut BTreeMap<String, Entry>) -> io::Result<()> {
+    let rel = normalize_path(path, cwd)?;
+    let full = cwd.join(path);
+    let meta = fs::symlink_metadata(&full)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Symbolic links are not supported by the staging index: {}", rel)));
+    }
+    if meta.is_dir() {
+        let mut children: Vec<_> = fs::read_dir(&full)?.collect::<Result<_, _>>()?;
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let name = child.file_name().to_string_lossy().into_owned();
+            if name == ".smk" || name == ".git" { continue; }
+            stage_file(repo, cwd, &path.join(child.file_name()), entries)?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Not a regular file: {}", rel)));
+    }
+    let bytes = fs::read(&full)?;
+    let hash = encode_hex(&Sha256::digest(&bytes));
+    fs::create_dir_all(objects_dir(repo))?;
+    let object_path = objects_dir(repo).join(&hash);
+    if !object_path.exists() {
+        let tmp = object_path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, object_path)?;
+    }
+    entries.insert(rel.clone(), Entry { path: rel, object: Some(hash) });
+    Ok(())
+}
+
+pub fn add(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "smk add requires at least one path")); }
+    let cwd = std::env::current_dir()?;
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut entries = load(&repo_abs)?;
+    for path in paths {
+        let rel = normalize_path(path, &cwd)?;
+        if cwd.join(path).exists() {
+            stage_file(&repo_abs, &cwd, path, &mut entries)?;
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("Path does not exist: {}", rel)));
+        }
+    }
+    save(&repo_abs, &entries)
+}
+
+pub fn remove(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "smk rm requires at least one path")); }
+    let cwd = std::env::current_dir()?;
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut entries = load(&repo_abs)?;
+    for path in paths {
+        let rel = normalize_path(path, &cwd)?;
+        entries.insert(rel.clone(), Entry { path: rel.clone(), object: None });
+        let full = cwd.join(path);
+        match fs::remove_file(full) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    save(&repo_abs, &entries)
+}
+
+pub fn reset(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut entries = load(&repo_abs)?;
+    if paths.is_empty() {
+        entries.clear();
+    } else {
+        let cwd = std::env::current_dir()?;
+        for path in paths {
+            let rel = normalize_path(path, &cwd)?;
+            entries.remove(&rel);
+        }
+    }
+    save(&repo_abs, &entries)
+}
+
+fn apply_staged(repo: &Path, root: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<()> {
+    for entry in entries.values() {
+        let rel = Path::new(&entry.path);
+        let target = root.join(rel);
+        if !target.starts_with(root) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Staged path escapes the checkout root"));
+        }
+        match &entry.object {
+            Some(hash) => {
+                let source = objects_dir(repo).join(hash);
+                let bytes = fs::read(&source)?;
+                if encode_hex(&Sha256::digest(&bytes)) != *hash {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Staged object hash mismatch: {}", entry.path)));
+                }
+                if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+                fs::write(target, bytes)?;
+            }
+            None => {
+                match fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn commit(repo: &Path, message: &str) -> io::Result<u32> {
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let entries = load(&repo_abs)?;
+    if entries.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nothing staged; use 'smk add' first"));
+    }
+    let refs = crate::refs::Refs::load(&repo_abs)?;
+    let base = refs.branches.get(&refs.head).copied().unwrap_or(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let root = std::env::temp_dir().join(format!("smk-stage-{}-{}", std::process::id(), stamp));
+    fs::create_dir_all(&root)?;
+    let result = (|| -> io::Result<u32> {
+        if base > 0 {
+            let mut descriptor = Vec::new();
+            crate::stream_to_writer(&repo_abs, base, &mut descriptor)?;
+            if descriptor.len() != 40 || &descriptor[..8] != crate::dag::DAG_MAGIC {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Staged commits currently require a Merkle DAG base snapshot"));
+            }
+            let mut root_hash = [0u8; 32];
+            root_hash.copy_from_slice(&descriptor[8..40]);
+            crate::dag::checkout_dag(&repo_abs, &root_hash, &root)?;
+        }
+        apply_staged(&repo_abs, &root, &entries)?;
+        crate::dag::ingest_dir_dag(&repo_abs, &root, None, message)
+    })();
+    let _ = fs::remove_dir_all(&root);
+    let version = result?;
+    crate::tx::atomic_write(&index_path(&repo_abs), b"")?;
+    let _ = fs::remove_dir_all(objects_dir(&repo_abs));
+    eprintln!("[smk] committed staged snapshot v{} ({} paths)", version, entries.len());
+    Ok(version)
+}
