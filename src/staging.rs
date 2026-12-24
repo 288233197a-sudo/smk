@@ -129,7 +129,7 @@ fn store_object(repo: &Path, rel: &str, bytes: &[u8]) -> io::Result<Entry> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(tmp, object_path)?;
+        crate::tx::atomic_replace(&tmp, &object_path)?;
     }
     Ok(Entry { path: rel.to_string(), object: Some(hash) })
 }
@@ -154,7 +154,7 @@ fn store_file(repo: &Path, rel: &str, source: &Path) -> io::Result<Entry> {
     if object.exists() {
         fs::remove_file(&temp)?;
     } else {
-        fs::rename(&temp, &object)?;
+        crate::tx::atomic_replace(&temp, &object)?;
     }
     Ok(Entry { path: rel.to_string(), object: Some(hash) })
 }
