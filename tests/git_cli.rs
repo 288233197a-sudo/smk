@@ -73,14 +73,14 @@ fn git_style_cli_and_zero_copy_file_paths() {
     let diff_status = Command::new(bin).arg("--repo").arg(&repo).args(["diff", "v1", "v2", "--name-status"]).output().unwrap();
     assert!(diff_status.status.success(), "{}", String::from_utf8_lossy(&diff_status.stderr));
     let diff_status_text = String::from_utf8_lossy(&diff_status.stdout);
-    assert!(diff_status_text.contains("M\\tREADME.md"), "{diff_status_text}");
-    assert!(diff_status_text.contains("A\\tuntracked.txt"), "{diff_status_text}");
+    assert!(diff_status_text.contains("M\tREADME.md"), "{diff_status_text}");
+    assert!(diff_status_text.contains("A\tuntracked.txt"), "{diff_status_text}");
 
     let diff_names = Command::new(bin).arg("--repo").arg(&repo).args(["diff", "v1", "v2", "--name-only"]).output().unwrap();
     assert!(diff_names.status.success(), "{}", String::from_utf8_lossy(&diff_names.stderr));
     let diff_names_text = String::from_utf8_lossy(&diff_names.stdout);
     assert!(diff_names_text.lines().any(|line| line == "README.md"), "{diff_names_text}");
-    assert!(!diff_names_text.contains("M\\t"), "{diff_names_text}");
+    assert!(!diff_names_text.contains("M\t"), "{diff_names_text}");
 
     let _ = fs::remove_dir_all(&ws);
 }
