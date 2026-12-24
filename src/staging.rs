@@ -76,6 +76,9 @@ fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
         }
     }
     if parts.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "A file or directory path is required")); }
+    if parts.first().map(|p| p == ".smk" || p == ".git").unwrap_or(false) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Repository metadata directories cannot be staged"));
+    }
     let normalized = parts.join("/");
     if normalized.contains(['\t', '\n', '\r']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Paths containing tabs or newlines are not supported"));
