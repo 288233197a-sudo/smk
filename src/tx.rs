@@ -15,9 +15,16 @@ fn is_smk_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        let comm = PathBuf::from(format!("/proc/{}/comm", pid));
-        if let Ok(name) = fs::read_to_string(comm) {
-            return name.trim().contains("smk");
+        // /proc is Linux-specific; macOS does not expose it by default.
+        // Use the portable ps interface to recognize active SMK processes.
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                return name.contains("smk");
+            }
         }
         false
     }
@@ -205,20 +212,42 @@ fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
 }
 
 pub fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
-    let mut tmp_os = target.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.tmp", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-    let mut f = File::create(&tmp_path)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Atomic-write target has no file name")
+    })?;
 
-    let res = atomic_replace(&tmp_path, target);
-    if let Some(parent) = target.parent() {
-        sync_dir(parent)?;
+    // create_new prevents concurrent writers from sharing or truncating a temp file.
+    let (tmp_path, mut file) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut name = file_name.to_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), id));
+        let candidate = parent.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_result = (|| {
+        file.write_all(data)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    res
+
+    if let Err(e) = atomic_replace(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    sync_dir(parent)
 }
 
 pub fn recover_if_dirty(repo: &Path) -> io::Result<()> {
