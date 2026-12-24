@@ -78,7 +78,7 @@ smk commit -m "message"    # commit only staged content; unstaged edits remain
 smk status --porcelain      # stable machine-readable status
 smk log --oneline -n 10     # compact, limited history
 smk diff v1 v2 --name-status # A/M/D file list between DAG snapshots
-smk commit ./src -m "..."  # commit is an alias for a streamed snapshot
+smk snap ./src -m "..."    # direct full-directory snapshot
 smk switch feature         # switch branch
 smk switch -c feature-x   # create and switch
 smk show HEAD              # show epoch metadata
@@ -87,7 +87,7 @@ smk ls-tree HEAD -r        # list the Merkle tree
 smk cat-file HEAD README.md # stream one virtual file
 ```
 
-Unlike Git, SMK does not require a staging index or a materialized working tree. `commit` is a direct snapshot alias; the repository's canonical history remains immutable CAS epochs. Commands that inspect file content stream through the Merkle DAG and do not materialize whole files in RAM.
+SMK supports both direct snapshots (`snap`) and staged commits (`add` + `commit`). The staging index stores immutable content-addressed file copies; the current staged-commit implementation assembles a temporary checkout before writing the next Merkle DAG snapshot. Reads from existing CAS objects retain the mmap-backed zero-copy path for uncompressed data. The staging-to-DAG path is being optimized to reuse unchanged subtrees without materializing the full base tree.
 
 ## License
 
