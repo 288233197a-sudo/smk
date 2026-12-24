@@ -11,6 +11,7 @@ mod refs;
 mod smask;
 mod tree;
 mod web;
+mod staging;
 
 use clap::{Parser, Subcommand};
 use delta::{apply_delta, encode_delta, should_use_patch, similarity_score, similarity_sketch};
@@ -45,13 +46,27 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Init,
-    #[command(alias = "commit")]
     Snap {
         input: Option<PathBuf>,
         #[arg(short, long, default_value = "snapshot")]
         message: String,
         #[arg(long)]
         base: Option<String>,
+    },
+    Add {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    Rm {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    Reset {
+        paths: Vec<PathBuf>,
+    },
+    Commit {
+        #[arg(short, long)]
+        message: String,
     },
     Stream {
         #[arg(default_value = "HEAD")]
@@ -1068,6 +1083,10 @@ tags: Default::default(),
 });
 match cli.command {
 Commands::Init => cmd_init(&cli.repo),
+Commands::Add { paths } => staging::add(&cli.repo, &paths),
+Commands::Rm { paths } => staging::remove(&cli.repo, &paths),
+Commands::Reset { paths } => staging::reset(&cli.repo, &paths),
+Commands::Commit { message } => staging::commit(&cli.repo, &message).map(|_| ()),
 Commands::Snap { input, message, base } => {
 let base_ver = match base {
 Some(b) => Some(r.resolve(&b)?),
