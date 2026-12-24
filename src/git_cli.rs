@@ -5,7 +5,7 @@ use memmap2::Mmap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn load_dag_root(repo: &Path, rev: &str) -> io::Result<(Mmap, HashMap<[u8; 32], crate::smask::CasEntry>, [u8; 32])> {
     let refs = Refs::load(repo)?;
@@ -66,10 +66,6 @@ impl Write for CompareWriter<'_> {
                         self.equal = false;
                     }
                     pos += n;
-                    if n < take {
-                        self.equal = false;
-                        break;
-                    }
                 }
                 Err(e) => return Err(e),
             }
