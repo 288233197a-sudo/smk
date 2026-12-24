@@ -138,20 +138,39 @@ pub fn add(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
     save(&repo_abs, &entries)
 }
 
+fn stage_delete_path(cwd: &Path, path: &Path, entries: &mut BTreeMap<String, Entry>) -> io::Result<()> {
+    let rel = normalize_path(path, cwd)?;
+    let full = cwd.join(path);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() => {
+            let mut children: Vec<_> = fs::read_dir(&full)?.collect::<Result<_, _>>()?;
+            children.sort_by_key(|e| e.file_name());
+            for child in children {
+                let name = child.file_name().to_string_lossy().into_owned();
+                if name == ".smk" || name == ".git" { continue; }
+                stage_delete_path(cwd, &path.join(child.file_name()), entries)?;
+            }
+            fs::remove_dir(&full)?;
+        }
+        Ok(_) => {
+            entries.insert(rel.clone(), Entry { path: rel, object: None });
+            fs::remove_file(&full)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            entries.insert(rel.clone(), Entry { path: rel, object: None });
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
 pub fn remove(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
     if paths.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "smk rm requires at least one path")); }
     let cwd = std::env::current_dir()?;
     let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut entries = load(&repo_abs)?;
     for path in paths {
-        let rel = normalize_path(path, &cwd)?;
-        entries.insert(rel.clone(), Entry { path: rel.clone(), object: None });
-        let full = cwd.join(path);
-        match fs::remove_file(full) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        stage_delete_path(&cwd, path, &mut entries)?;
     }
     save(&repo_abs, &entries)
 }
