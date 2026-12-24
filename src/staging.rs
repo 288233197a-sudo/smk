@@ -83,7 +83,17 @@ fn prune_objects(repo: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<(
 
 fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
     let rel = if path.is_absolute() {
-        path.strip_prefix(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
+        if path.components().any(|component| component == Component::ParentDir) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Staged paths cannot contain '..'"));
+        }
+        // Canonicalize the parent, not the leaf: this resolves aliases such as
+        // macOS /var -> /private/var while preserving a final symlink as a leaf.
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "A file or directory path is required")
+        })?;
+        let parent = path.parent().unwrap_or_else(|| Path::new(".")).canonicalize()?;
+        let absolute = parent.join(name);
+        absolute.strip_prefix(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
     } else { path };
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -213,7 +223,7 @@ fn stage_file(repo: &Path, cwd: &Path, path: &Path, entries: &mut BTreeMap<Strin
 
 pub fn add(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
     if paths.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "smk add requires at least one path")); }
-    let cwd = std::env::current_dir()?;
+    let cwd = std::env::current_dir()?.canonicalize()?;
     let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut entries = load(&repo_abs)?;
     for path in paths {
