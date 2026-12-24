@@ -150,10 +150,15 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let mut deleted = Vec::new();
     for (rel, _size) in &tracked {
         let path = cwd.join(rel);
-        if !fs::symlink_metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
-            deleted.push(rel.clone());
-        } else if !file_matches_snapshot(&mmap, &index, &root_hash, rel, &path)? {
-            modified.push(rel.clone());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                if !file_matches_snapshot(&mmap, &index, &root_hash, rel, &path)? {
+                    modified.push(rel.clone());
+                }
+            }
+            Ok(_) => modified.push(rel.clone()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => deleted.push(rel.clone()),
+            Err(err) => return Err(err),
         }
     }
     let untracked: Vec<String> = work.into_iter().filter(|p| !tracked.contains_key(p)).collect();
