@@ -13,31 +13,63 @@ fn is_smk_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    #[cfg(unix)]
+
+    #[cfg(target_os = "linux")]
     {
-        // /proc is Linux-specific; macOS does not expose it by default.
-        // Use the portable ps interface to recognize active SMK processes.
-        if let Ok(out) = std::process::Command::new("ps")
+        let comm = PathBuf::from(format!("/proc/{}/comm", pid));
+        fs::read_to_string(comm)
+            .map(|name| name.trim().to_ascii_lowercase().contains("smk"))
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // macOS has no /proc. If ps cannot be queried, fail closed and keep
+        // the lock rather than risk stealing it from a live process.
+        match std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
         {
-            if out.status.success() {
-                let name = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                return name.contains("smk");
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase()
+                    .contains("smk")
             }
+            Ok(out) if out.stdout.is_empty() => false,
+            Ok(_) | Err(_) => true,
         }
-        false
     }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        match std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase()
+                    .contains("smk")
+            }
+            Ok(out) if out.stdout.is_empty() => false,
+            Ok(_) | Err(_) => true,
+        }
+    }
+
     #[cfg(windows)]
     {
-        if let Ok(out) = std::process::Command::new("tasklist")
+        match std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
             .output()
         {
-            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return s.contains(&format!("\"{}\"", pid)) && s.contains("smk");
+            Ok(out) => {
+                let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                s.contains(&format!("\"{}\"", pid)) && s.contains("smk")
+            }
+            Err(_) => true,
         }
-        false
     }
 }
 
@@ -60,9 +92,9 @@ impl RepoLock {
                         let mut parts = raw.trim().split(':');
                         if let Some(pid_str) = parts.next() {
                             if let Ok(owner_pid) = pid_str.parse::<u32>() {
-                                let ts = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                                let expired = ts > 0 && now_secs().saturating_sub(ts) > 3600;
-                                if owner_pid != std::process::id() && (!is_smk_pid_alive(owner_pid) || expired) {
+                                // Lock age is not proof of process death: a long-running
+                                // operation must retain its lock for as long as it is alive.
+                                if owner_pid != std::process::id() && !is_smk_pid_alive(owner_pid) {
                                     let _ = fs::remove_file(&lock_path);
                                     continue;
                                 }
@@ -186,7 +218,37 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(tmp_path, target) {
+    // Canonicalize parent directories (including macOS /var -> /private/var)
+    // and rebuild the final component to normalize trailing separators.
+    fn normalized_file_path(path: &Path) -> io::Result<PathBuf> {
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Atomic-replace path has no file name")
+        })?;
+        let parent = path.parent().unwrap_or_else(|| Path::new(".")).canonicalize()?;
+        Ok(parent.join(name))
+    }
+
+    let source = normalized_file_path(tmp_path)?;
+    let destination = normalized_file_path(target)?;
+    if source.parent() != destination.parent() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Atomic replacement requires source and target in the same directory",
+        ));
+    }
+    match fs::symlink_metadata(&destination) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot atomically replace a directory with a file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    match fs::rename(&source, &destination) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
         Err(_) => {
@@ -197,8 +259,8 @@ pub fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
             }
             const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
             const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-            let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let dst_w: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let src_w: Vec<u16> = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let dst_w: Vec<u16> = destination.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
             if ok != 0 {
                 Ok(())
