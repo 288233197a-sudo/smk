@@ -68,11 +68,16 @@ enum Commands {
         #[arg(short, long)]
         message: String,
     },
+    Restore {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        staged: bool,
+    },
     Stream {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    #[command(alias = "restore")]
     Checkout {
         rev: String,
         output: PathBuf,
@@ -1087,6 +1092,7 @@ Commands::Add { paths } => staging::add(&cli.repo, &paths),
 Commands::Rm { paths } => staging::remove(&cli.repo, &paths),
 Commands::Reset { paths } => staging::reset(&cli.repo, &paths),
 Commands::Commit { message } => staging::commit(&cli.repo, &message).map(|_| ()),
+Commands::Restore { paths, staged } => staging::restore(&cli.repo, &paths, staged),
 Commands::Snap { input, message, base } => {
 let base_ver = match base {
 Some(b) => Some(r.resolve(&b)?),
