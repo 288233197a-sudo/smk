@@ -86,6 +86,34 @@ fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
     Ok(normalized)
 }
 
+fn store_object(repo: &Path, rel: &str, bytes: &[u8]) -> io::Result<Entry> {
+    let hash = encode_hex(&Sha256::digest(bytes));
+    fs::create_dir_all(objects_dir(repo))?;
+    let object_path = objects_dir(repo).join(&hash);
+    if !object_path.exists() {
+        let tmp = object_path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, object_path)?;
+    }
+    Ok(Entry { path: rel.to_string(), object: Some(hash) })
+}
+
+fn read_head_file(repo: &Path, head: u32, rel: &str) -> io::Result<Vec<u8>> {
+    let mut descriptor = Vec::new();
+    crate::stream_to_writer(repo, head, &mut descriptor)?;
+    if descriptor.len() != 40 || &descriptor[..8] != crate::dag::DAG_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "File restore requires a Merkle DAG snapshot"));
+    }
+    let mut root_hash = [0u8; 32];
+    root_hash.copy_from_slice(&descriptor[8..40]);
+    let mut bytes = Vec::new();
+    crate::dag::read_virtual_file(repo, &root_hash, rel, 0, None, &mut bytes)?;
+    Ok(bytes)
+}
+
 fn stage_file(repo: &Path, cwd: &Path, path: &Path, entries: &mut BTreeMap<String, Entry>) -> io::Result<()> {
     let rel = normalize_path(path, cwd)?;
     let full = cwd.join(path);
@@ -107,18 +135,7 @@ fn stage_file(repo: &Path, cwd: &Path, path: &Path, entries: &mut BTreeMap<Strin
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Not a regular file: {}", rel)));
     }
     let bytes = fs::read(&full)?;
-    let hash = encode_hex(&Sha256::digest(&bytes));
-    fs::create_dir_all(objects_dir(repo))?;
-    let object_path = objects_dir(repo).join(&hash);
-    if !object_path.exists() {
-        let tmp = object_path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, object_path)?;
-    }
-    entries.insert(rel.clone(), Entry { path: rel, object: Some(hash) });
+    entries.insert(rel.clone(), store_object(repo, &rel, &bytes)?);
     Ok(())
 }
 
@@ -287,4 +304,63 @@ pub fn matches_working(repo: &Path, rel: &str, working: &Path) -> io::Result<boo
         }
         if na == 0 { return Ok(true); }
     }
+}
+
+
+pub fn restore(repo: &Path, paths: &[PathBuf], staged: bool) -> io::Result<()> {
+    if paths.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "smk restore requires at least one path")); }
+    let cwd = std::env::current_dir()?;
+    let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut entries = load(&repo_abs)?;
+    let refs = crate::refs::Refs::load(&repo_abs)?;
+    let head = refs.branches.get(&refs.head).copied().unwrap_or(0);
+
+    for path in paths {
+        let rel = normalize_path(path, &cwd)?;
+        let target = cwd.join(path);
+        if staged {
+            if head == 0 {
+                entries.remove(&rel);
+            } else {
+                match read_head_file(&repo_abs, head, &rel) {
+                    Ok(bytes) => { entries.insert(rel.clone(), store_object(&repo_abs, &rel, &bytes)?); }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => { entries.remove(&rel); }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let staged_entry = entries.get(&rel);
+            let bytes = match staged_entry {
+                Some(entry) => match &entry.object {
+                    Some(hash) => {
+                        let data = fs::read(objects_dir(&repo_abs).join(hash))?;
+                        if encode_hex(&Sha256::digest(&data)) != *hash {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Staged object hash mismatch: {}", rel)));
+                        }
+                        Some(data)
+                    }
+                    None => None,
+                },
+                None if head > 0 => Some(read_head_file(&repo_abs, head, &rel)?),
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, format!("No staged or HEAD version for {}", rel))),
+            };
+            match bytes {
+                Some(data) => {
+                    if let Ok(meta) = fs::symlink_metadata(&target) {
+                        if meta.file_type().is_symlink() || meta.is_file() { fs::remove_file(&target)?; }
+                        else { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Cannot restore over a directory: {}", rel))); }
+                    }
+                    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+                    crate::tx::atomic_write(&target, &data)?;
+                }
+                None => match fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
+    if staged { save(&repo_abs, &entries)?; }
+    Ok(())
 }
