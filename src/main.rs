@@ -75,6 +75,10 @@ enum Commands {
     Diff {
         rev1: String,
         rev2: String,
+        #[arg(long, conflicts_with = "name_status")]
+        name_only: bool,
+        #[arg(long)]
+        name_status: bool,
     },
     Branch {
         name: Option<String>,
@@ -94,6 +98,8 @@ enum Commands {
     Status {
         #[arg(short, long)]
         short: bool,
+        #[arg(long)]
+        porcelain: bool,
     },
     Switch {
         branch: String,
@@ -1081,11 +1087,11 @@ cmd_checkout(&cli.repo, &rev, v, &output)
 }
 Commands::Merge { source, strategy } => cmd_merge(&cli.repo, &r, &source, strategy.as_deref()),
 Commands::Rebase { rev, onto } => cmd_rebase(&cli.repo, r.resolve(&rev)?, r.resolve(&onto)?),
-Commands::Diff { rev1, rev2 } => cmd_diff(&cli.repo, r.resolve(&rev1)?, r.resolve(&rev2)?),
+Commands::Diff { rev1, rev2, name_only, name_status } => cmd_diff(&cli.repo, r.resolve(&rev1)?, r.resolve(&rev2)?, name_only, name_status),
 Commands::Branch { name, switch } => refs::cmd_branch(&cli.repo, name, switch),
 Commands::Tag { name, rev } => refs::cmd_tag(&cli.repo, name, rev),
 Commands::Log { max_count, oneline } => refs::cmd_log(&cli.repo, max_count, oneline),
-Commands::Status { short } => git_cli::status(&cli.repo, short),
+Commands::Status { short, porcelain } => git_cli::status(&cli.repo, short || porcelain),
 Commands::Switch { branch, create } => git_cli::switch(&cli.repo, &branch, create),
 Commands::Show { rev } => git_cli::show(&cli.repo, &rev),
 Commands::RevParse { rev } => git_cli::rev_parse(&cli.repo, &rev),
