@@ -178,7 +178,7 @@ pub fn switch(repo: &Path, branch: &str, create: bool) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Branch '{}' already exists", branch)));
         }
         let current = refs.branches.get(&refs.head).copied().unwrap_or(0);
-        if current > 0 { refs.branches.insert(branch.to_string(), current); }
+        refs.branches.insert(branch.to_string(), current);
     } else if !refs.branches.contains_key(branch) {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("Branch '{}' not found; use -c to create it", branch)));
     }
