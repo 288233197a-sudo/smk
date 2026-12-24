@@ -85,7 +85,12 @@ enum Commands {
         name: Option<String>,
         rev: Option<String>,
     },
-    Log,
+    Log {
+        #[arg(short = 'n', long = "max-count")]
+        max_count: Option<usize>,
+        #[arg(long)]
+        oneline: bool,
+    },
     Status {
         #[arg(short, long)]
         short: bool,
@@ -1079,7 +1084,7 @@ Commands::Rebase { rev, onto } => cmd_rebase(&cli.repo, r.resolve(&rev)?, r.reso
 Commands::Diff { rev1, rev2 } => cmd_diff(&cli.repo, r.resolve(&rev1)?, r.resolve(&rev2)?),
 Commands::Branch { name, switch } => refs::cmd_branch(&cli.repo, name, switch),
 Commands::Tag { name, rev } => refs::cmd_tag(&cli.repo, name, rev),
-Commands::Log => refs::cmd_log(&cli.repo),
+Commands::Log { max_count, oneline } => refs::cmd_log(&cli.repo, max_count, oneline),
 Commands::Status { short } => git_cli::status(&cli.repo, short),
 Commands::Switch { branch, create } => git_cli::switch(&cli.repo, &branch, create),
 Commands::Show { rev } => git_cli::show(&cli.repo, &rev),
