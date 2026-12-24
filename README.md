@@ -22,14 +22,6 @@ stdin / file / dir ──► FastCDC (Gear Hash) ──► SHA-256 Deduplication
 O(1) payload RAM stdout ◄── Zero-Copy mmap + PATCH ◄── vN.smask (BLAKE3-sealed)
 ```
 
-## Benchmark Example (5.24 MB Binary + 5-Byte Prefix Insertion)
-
-| Metric | Git | smk |
-| :--- | :--- | :--- |
-| **New CAS storage written** | ~5.24 MB (full blob copy) | **0 bytes** (`13 B` inline `PATCH`) |
-| **Metadata / Manifest size** | Pack index overhead | **3.19 KB** (`.smask`) |
-| **Checkout / Stream RAM** | Scales with blob size | **O(1) payload memory + 44 B/chunk metadata index** |
-
 ## Quick Start
 
 ```bash
@@ -119,18 +111,47 @@ MIT OR Apache-2.0
 
 
 
-## Real-World Benchmark vs Git (v26.4.13, Windows Release Build)
+## Benchmarks vs Git (Windows, local release binaries)
 
-| Workload | Metric | Git | **smk** | Advantage |
-| :--- | :--- | :--- | :--- | :--- |
-| **50 MB Binary + 16 B Prefix Shift** | Repository Only (`.git` vs `.smk`) | 100.06 MB | **50.08 MB** | **2.0x smaller** |
-| **50 MB Binary + 16 B Prefix Shift** | Total With Worktree (2 versions) | 150.06 MB | **100.08 MB** | **1.5x smaller** |
-| **50 MB Binary + 16 B Prefix Shift** | Incremental Snapshot (`v2`) | 1,982 ms | **274 ms** | **7.2x faster** |
-| **50 MB Binary + 16 B Prefix Shift** | Peak RAM (`v2`) | 8.91 MB | **8.18 MB** | **Lower RAM** |
-| **2,000-File Tree (Merkle DAG)** | Repository Only (`.git` vs `.smk`) | 0.36 MB | **0.93 MB** | Per-chunk Deflate + DAG |
-| **2,000-File Tree (Merkle DAG)** | Total With Worktree (2 versions) | 1.72 MB | **2.29 MB** | No loose objects |
-| **2,000-File Tree (Merkle DAG)** | Initial Snapshot (`v1`) | 13,635 ms | **602 ms** | **22.6x faster** |
-| **2,000-File Tree (Merkle DAG)** | Incremental Snapshot (`v2`) | 409 ms | **186 ms** | **2.2x faster** |
-| **2,000-File Tree (Merkle DAG)** | Peak RAM (`v2`) | 8.34 MB | **8.96 MB** | ~Equal (~8.9 MB) |
-| **2,000-File Tree (Merkle DAG)** | Tree Diff (`v1 -> v2`) | 370 ms | **46 ms** | **8.0x faster** |
+The following measurements compare Git and SMK on the same machine and local filesystem. Each result is a single run, not a statistically controlled benchmark; timings can vary with filesystem cache, background activity, and machine load.
+
+### Results
+
+| Workload | Operation | Git | **SMK** | SMK speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **64 MiB binary + 16-byte prefix insertion** | Initial commit / snapshot | 2,715.47 ms | **643.59 ms** | **4.22x** |
+| | Incremental commit / snapshot | 2,692.94 ms | **366.93 ms** | **7.34x** |
+| **2,000 files × 4 KiB (7.81 MiB); modify 100 files** | Initial commit / snapshot | 11,366.64 ms | **1,080.81 ms** | **10.52x** |
+| | Incremental commit / snapshot | 817.67 ms | **315.49 ms** | **2.59x** |
+| **256 MiB binary; overwrite 4 KiB at offset 128 MiB** | Initial commit / snapshot | 9,364.22 ms | **970.98 ms** | **9.64x** |
+| | Incremental commit / snapshot | 9,235.49 ms | **1,171.36 ms** | **7.89x** |
+
+### Repository storage
+
+Sizes were measured after both versions were committed/snapshotted. “Total” includes the working file/tree as well as repository metadata and objects.
+
+| Workload | Metric | Git | **SMK** |
+| :--- | :--- | ---: | ---: |
+| **64 MiB binary + prefix insertion** | Repository (.git / .smk) | 128.07 MiB | **64.10 MiB** |
+| | Total including worktree | 192.07 MiB | **128.10 MiB** |
+| **2,000-file tree** | Repository (.git / .smk) | 8.49 MiB | **8.63 MiB** |
+| | Total including worktree | 16.30 MiB | **16.44 MiB** |
+| **256 MiB binary + 4 KiB overwrite** | Repository (.git / .smk) | 512.18 MiB | **256.57 MiB** |
+| | Total including worktree | 768.18 MiB | **512.57 MiB** |
+
+### SMK snapshot accounting
+
+- **64 MiB prefix insertion:** the second snapshot reported 0 new payload bytes, one inline PATCH of 24 bytes, and 67,108,856 deduplicated bytes.
+- **2,000-file tree:** the second snapshot reported 10,815 new bytes, 100 PATCH records totaling 900 bytes, and 8,295,695 deduplicated bytes.
+- **256 MiB file:** after the 4 KiB overwrite, the second snapshot reported 164,449 new bytes, no PATCH records, and 268,271,007 deduplicated bytes. This case demonstrates chunk-level deduplication, not an inline PATCH.
+
+### Methodology and limitations
+
+- The 64 MiB test inserted a 16-byte prefix into the binary.
+- The tree test used 2,000 files of 4 KiB each and modified the first 100 files.
+- The large-file test generated 256 MiB of random data and overwrote 4 KiB in the middle of the file.
+- Initial and incremental operations were timed separately. Storage was measured after the second version.
+- These are single-run local measurements. No warm-up series, repeated-run median, controlled cache state, peak-RAM measurement, or I/O instrumentation was collected.
+- Incremental snapshot time for a large file includes scanning/processing the file; the 4 KiB modification size does not mean only 4 KiB was read.
+- Results describe these workloads and this machine; they are not universal performance guarantees.
 
