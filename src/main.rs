@@ -57,6 +57,7 @@ enum Commands {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
+    #[command(alias = "restore")]
     Checkout {
         rev: String,
         output: PathBuf,
