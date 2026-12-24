@@ -29,6 +29,9 @@ fn git_style_cli_and_zero_copy_file_paths() {
     let clean_short = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["status", "--short"]).output().unwrap();
     assert!(clean_short.status.success());
     assert!(clean_short.stdout.is_empty(), "{}", String::from_utf8_lossy(&clean_short.stdout));
+    let clean_porcelain = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["status", "--porcelain"]).output().unwrap();
+    assert!(clean_porcelain.status.success());
+    assert!(clean_porcelain.stdout.is_empty(), "{}", String::from_utf8_lossy(&clean_porcelain.stdout));
 
     let history = Command::new(bin).arg("--repo").arg(&repo).args(["log", "--oneline", "-n", "1"]).output().unwrap();
     assert!(history.status.success(), "{}", String::from_utf8_lossy(&history.stderr));
@@ -65,6 +68,19 @@ fn git_style_cli_and_zero_copy_file_paths() {
     let file = Command::new(bin).arg("--repo").arg(&repo).args(["cat-file", "HEAD", "README.md"]).output().unwrap();
     assert!(file.status.success(), "{}", String::from_utf8_lossy(&file.stderr));
     assert_eq!(file.stdout, b"SMK git-style CLI\n");
+
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&project).arg("-m").arg("second").status().unwrap().success());
+    let diff_status = Command::new(bin).arg("--repo").arg(&repo).args(["diff", "v1", "v2", "--name-status"]).output().unwrap();
+    assert!(diff_status.status.success(), "{}", String::from_utf8_lossy(&diff_status.stderr));
+    let diff_status_text = String::from_utf8_lossy(&diff_status.stdout);
+    assert!(diff_status_text.contains("M\\tREADME.md"), "{diff_status_text}");
+    assert!(diff_status_text.contains("A\\tuntracked.txt"), "{diff_status_text}");
+
+    let diff_names = Command::new(bin).arg("--repo").arg(&repo).args(["diff", "v1", "v2", "--name-only"]).output().unwrap();
+    assert!(diff_names.status.success(), "{}", String::from_utf8_lossy(&diff_names.stderr));
+    let diff_names_text = String::from_utf8_lossy(&diff_names.stdout);
+    assert!(diff_names_text.lines().any(|line| line == "README.md"), "{diff_names_text}");
+    assert!(!diff_names_text.contains("M\\t"), "{diff_names_text}");
 
     let _ = fs::remove_dir_all(&ws);
 }
