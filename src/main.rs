@@ -898,32 +898,32 @@ Refs::load(repo)?.save(repo)?;
 eprintln!("[smk] initialized CAS repository at {} (branch: main)", repo.display());
 Ok(())
 }
-fn cmd_diff(repo: &Path, v1: u32, v2: u32) -> io::Result<()> {
-    let (mut b1, mut b2) = (Vec::new(), Vec::new());
-    if stream_to_writer(repo, v1, &mut b1).is_ok() && stream_to_writer(repo, v2, &mut b2).is_ok()
-        && b1.len() == 40 && b2.len() == 40 && &b1[..8] == dag::DAG_MAGIC && &b2[..8] == dag::DAG_MAGIC
+fn cmd_diff(repo: &Path, v1: u32, v2: u32, name_only: bool, name_status: bool) -> io::Result<()> {
+    let mut b1 = Vec::new();
+    let mut b2 = Vec::new();
+    if stream_to_writer(repo, v1, &mut b1).is_ok()
+        && stream_to_writer(repo, v2, &mut b2).is_ok()
+        && b1.len() == 40
+        && b2.len() == 40
+        && &b1[..8] == dag::DAG_MAGIC
+        && &b2[..8] == dag::DAG_MAGIC
     {
-        let (mut r1, mut r2) = ([0u8; 32], [0u8; 32]);
+        let mut r1 = [0u8; 32];
+        let mut r2 = [0u8; 32];
         r1.copy_from_slice(&b1[8..40]);
         r2.copy_from_slice(&b2[8..40]);
         let st = dag::diff_dag(repo, &r1, &r2)?;
-        println!("=== Merkle DAG Diff v{} -> v{} (O(log N) subtree skip) ===", v1, v2);
-        println!("Skipped unchanged subtrees : {}", st.skipped_subtrees);
-        for f in &st.added { println!("  + {}", f); }
-        for f in &st.modified { println!("  ~ {}", f); }
-        for f in &st.removed { println!("  - {}", f); }
-        if st.added.is_empty() && st.modified.is_empty() && st.removed.is_empty() { println!("  (no file changes)"); }
-        return Ok(());
-    }
-    let mut b1 = Vec::new();
-    let mut b2 = Vec::new();
-    if stream_to_writer(repo, v1, &mut b1).is_ok() && stream_to_writer(repo, v2, &mut b2).is_ok() {
-        if b1.len() == 40 && b2.len() == 40 && &b1[0..8] == dag::DAG_MAGIC && &b2[0..8] == dag::DAG_MAGIC {
-            let mut r1 = [0u8; 32];
-            let mut r2 = [0u8; 32];
-            r1.copy_from_slice(&b1[8..40]);
-            r2.copy_from_slice(&b2[8..40]);
-            let st = dag::diff_dag(repo, &r1, &r2)?;
+        if name_only || name_status {
+            for path in &st.added {
+                if name_status { println!("A\\t{}", path); } else { println!("{}", path); }
+            }
+            for path in &st.modified {
+                if name_status { println!("M\\t{}", path); } else { println!("{}", path); }
+            }
+            for path in &st.removed {
+                if name_status { println!("D\\t{}", path); } else { println!("{}", path); }
+            }
+        } else {
             println!("=== Merkle DAG Diff v{} -> v{} (O(log N) subtree skip) ===", v1, v2);
             println!("Skipped unchanged subtrees : {}", st.skipped_subtrees);
             for f in &st.added { println!("  + {}", f); }
@@ -932,43 +932,45 @@ fn cmd_diff(repo: &Path, v1: u32, v2: u32) -> io::Result<()> {
             if st.added.is_empty() && st.modified.is_empty() && st.removed.is_empty() {
                 println!("  (no file changes)");
             }
-            return Ok(());
+        }
+        return Ok(());
+    }
+
+    let m1 = Smask::from_file(&mask_path(repo, v1))?;
+    let m2 = Smask::from_file(&mask_path(repo, v2))?;
+    let map1: HashMap<[u8; 32], u32> = m1.dict.into_iter().map(|(h, e)| (h, e.len)).collect();
+    let map2: HashMap<[u8; 32], u32> = m2.dict.into_iter().map(|(h, e)| (h, e.len)).collect();
+    let (mut keep_c, mut keep_b, mut ins_c, mut ins_b, mut drop_c, mut drop_b) = (0, 0u64, 0, 0u64, 0, 0u64);
+    let (mut patch_c, mut patch_b) = (0usize, 0usize);
+    for inst in &m2.instructions {
+        if let Inst::Patch { delta, .. } = inst {
+            patch_c += 1;
+            patch_b += delta.len();
         }
     }
-let m1 = Smask::from_file(&mask_path(repo, v1))?;
-let m2 = Smask::from_file(&mask_path(repo, v2))?;
-let map1: HashMap<[u8; 32], u32> = m1.dict.into_iter().map(|(h, e)| (h, e.len)).collect();
-let map2: HashMap<[u8; 32], u32> = m2.dict.into_iter().map(|(h, e)| (h, e.len)).collect();
-let (mut keep_c, mut keep_b, mut ins_c, mut ins_b, mut drop_c, mut drop_b) = (0, 0u64, 0, 0u64, 0, 0u64);
-let (mut patch_c, mut patch_b) = (0usize, 0usize);
-for inst in &m2.instructions {
-if let Inst::Patch { delta, .. } = inst {
-patch_c += 1;
-patch_b += delta.len();
+    for (h, len) in &map2 {
+        if map1.contains_key(h) {
+            keep_c += 1;
+            keep_b += *len as u64;
+        } else {
+            ins_c += 1;
+            ins_b += *len as u64;
+        }
+    }
+    for (h, len) in &map1 {
+        if !map2.contains_key(h) {
+            drop_c += 1;
+            drop_b += *len as u64;
+        }
+    }
+    println!("=== Diff v{} -> v{} (Zero-CAS metadata) ===", v1, v2);
+    println!("KEEP   : {} chunks ({} B)", keep_c, keep_b);
+    println!("PATCH  : {} deltas ({} B in .smask)", patch_c, patch_b);
+    println!("INSERT : {} chunks (+{} B in CAS)", ins_c, ins_b);
+    println!("DROP   : {} chunks (-{} B)", drop_c, drop_b);
+    Ok(())
 }
-}
-for (h, len) in &map2 {
-if map1.contains_key(h) {
-keep_c += 1;
-keep_b += *len as u64;
-} else {
-ins_c += 1;
-ins_b += *len as u64;
-}
-}
-for (h, len) in &map1 {
-if !map2.contains_key(h) {
-drop_c += 1;
-drop_b += *len as u64;
-}
-}
-println!("=== Diff v{} -> v{} (Zero-CAS metadata) ===", v1, v2);
-println!("KEEP   : {} chunks ({} B)", keep_c, keep_b);
-println!("PATCH  : {} deltas ({} B in .smask)", patch_c, patch_b);
-println!("INSERT : {} chunks (+{} B in CAS)", ins_c, ins_b);
-println!("DROP   : {} chunks (-{} B)", drop_c, drop_b);
-Ok(())
-}
+
 pub fn cmd_rebase(repo: &Path, version: u32, onto: u32) -> io::Result<()> {
 let path = mask_path(repo, version);
 let mut smask = Smask::from_file(&path)?;
