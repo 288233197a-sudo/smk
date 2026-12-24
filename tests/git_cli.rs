@@ -87,6 +87,10 @@ fn git_style_cli_and_zero_copy_file_paths() {
     fs::write(project.join("staged.txt"), b"staged new file\n").unwrap();
     let add = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["add", "README.md", "staged.txt"]).output().unwrap();
     assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    let staged_status = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["status", "--short"]).output().unwrap();
+    let staged_status_text = String::from_utf8_lossy(&staged_status.stdout);
+    assert!(staged_status_text.contains("M README.md"), "{staged_status_text}");
+    assert!(staged_status_text.contains("A staged.txt"), "{staged_status_text}");
     fs::write(project.join("README.md"), b"later unstaged edit\n").unwrap();
     let staged_commit = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["commit", "-m", "staged snapshot"]).output().unwrap();
     assert!(staged_commit.status.success(), "{}", String::from_utf8_lossy(&staged_commit.stderr));
