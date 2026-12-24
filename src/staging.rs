@@ -63,6 +63,24 @@ fn save(repo: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<()> {
     crate::tx::atomic_write(&index_path(repo), out.as_bytes())
 }
 
+fn prune_objects(repo: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<()> {
+    let live: std::collections::HashSet<&str> = entries.values()
+        .filter_map(|entry| entry.object.as_deref())
+        .collect();
+    let dir = objects_dir(repo);
+    if !dir.exists() { return Ok(()); }
+    for item in fs::read_dir(&dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".tmp") || name.starts_with(".stage-") { continue; }
+        if !live.contains(name.as_ref()) && item.file_type()?.is_file() {
+            fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
     let rel = if path.is_absolute() {
         path.strip_prefix(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
@@ -207,7 +225,8 @@ pub fn add(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("Path does not exist: {}", rel)));
         }
     }
-    save(&repo_abs, &entries)
+    save(&repo_abs, &entries)?;
+    prune_objects(&repo_abs, &entries)
 }
 
 fn stage_delete_path(cwd: &Path, path: &Path, entries: &mut BTreeMap<String, Entry>) -> io::Result<()> {
@@ -244,7 +263,8 @@ pub fn remove(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
     for path in paths {
         stage_delete_path(&cwd, path, &mut entries)?;
     }
-    save(&repo_abs, &entries)
+    save(&repo_abs, &entries)?;
+    prune_objects(&repo_abs, &entries)
 }
 
 pub fn reset(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
@@ -259,7 +279,8 @@ pub fn reset(repo: &Path, paths: &[PathBuf]) -> io::Result<()> {
             entries.remove(&rel);
         }
     }
-    save(&repo_abs, &entries)
+    save(&repo_abs, &entries)?;
+    prune_objects(&repo_abs, &entries)
 }
 
 fn apply_staged(repo: &Path, root: &Path, entries: &BTreeMap<String, Entry>) -> io::Result<()> {
