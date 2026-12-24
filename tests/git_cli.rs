@@ -21,7 +21,7 @@ fn git_style_cli_and_zero_copy_file_paths() {
     fs::write(project.join("src/main.rs"), b"fn main() {}\n").unwrap();
 
     assert!(Command::new(bin).arg("--repo").arg(&repo).arg("init").status().unwrap().success());
-    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("commit").arg(&project).arg("-m").arg("initial").status().unwrap().success());
+    assert!(Command::new(bin).arg("--repo").arg(&repo).arg("snap").arg(&project).arg("-m").arg("initial").status().unwrap().success());
 
     let clean = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).arg("status").output().unwrap();
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
@@ -81,6 +81,31 @@ fn git_style_cli_and_zero_copy_file_paths() {
     let diff_names_text = String::from_utf8_lossy(&diff_names.stdout);
     assert!(diff_names_text.lines().any(|line| line == "README.md"), "{diff_names_text}");
     assert!(!diff_names_text.contains("M\t"), "{diff_names_text}");
+
+
+    fs::write(project.join("README.md"), b"staged README\n").unwrap();
+    fs::write(project.join("staged.txt"), b"staged new file\n").unwrap();
+    let add = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["add", "README.md", "staged.txt"]).output().unwrap();
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    fs::write(project.join("README.md"), b"later unstaged edit\n").unwrap();
+    let staged_commit = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["commit", "-m", "staged snapshot"]).output().unwrap();
+    assert!(staged_commit.status.success(), "{}", String::from_utf8_lossy(&staged_commit.stderr));
+    let staged_readme = Command::new(bin).arg("--repo").arg(&repo).args(["cat-file", "HEAD", "README.md"]).output().unwrap();
+    assert!(staged_readme.status.success(), "{}", String::from_utf8_lossy(&staged_readme.stderr));
+    assert_eq!(staged_readme.stdout, b"staged README\n");
+    let staged_new = Command::new(bin).arg("--repo").arg(&repo).args(["cat-file", "HEAD", "staged.txt"]).output().unwrap();
+    assert!(staged_new.status.success());
+    assert_eq!(staged_new.stdout, b"staged new file\n");
+    let unstaged = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["status", "--short"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&unstaged.stdout).contains(" M README.md"));
+
+    let remove = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["rm", "src/main.rs"]).output().unwrap();
+    assert!(remove.status.success(), "{}", String::from_utf8_lossy(&remove.stderr));
+    assert!(!project.join("src/main.rs").exists());
+    let deletion_commit = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["commit", "-m", "remove source"]).output().unwrap();
+    assert!(deletion_commit.status.success(), "{}", String::from_utf8_lossy(&deletion_commit.stderr));
+    let deleted = Command::new(bin).arg("--repo").arg(&repo).args(["cat-file", "HEAD", "src/main.rs"]).output().unwrap();
+    assert!(!deleted.status.success());
 
     let _ = fs::remove_dir_all(&ws);
 }
