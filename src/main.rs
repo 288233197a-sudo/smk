@@ -915,13 +915,13 @@ fn cmd_diff(repo: &Path, v1: u32, v2: u32, name_only: bool, name_status: bool) -
         let st = dag::diff_dag(repo, &r1, &r2)?;
         if name_only || name_status {
             for path in &st.added {
-                if name_status { println!("A\\t{}", path); } else { println!("{}", path); }
+                if name_status { println!("A\t{}", path); } else { println!("{}", path); }
             }
             for path in &st.modified {
-                if name_status { println!("M\\t{}", path); } else { println!("{}", path); }
+                if name_status { println!("M\t{}", path); } else { println!("{}", path); }
             }
             for path in &st.removed {
-                if name_status { println!("D\\t{}", path); } else { println!("{}", path); }
+                if name_status { println!("D\t{}", path); } else { println!("{}", path); }
             }
         } else {
             println!("=== Merkle DAG Diff v{} -> v{} (O(log N) subtree skip) ===", v1, v2);
