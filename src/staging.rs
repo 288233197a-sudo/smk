@@ -379,35 +379,21 @@ pub fn restore(repo: &Path, paths: &[PathBuf], staged: bool) -> io::Result<()> {
                 }
             }
         } else {
-            let staged_entry = entries.get(&rel);
-            let bytes = match staged_entry {
-                Some(entry) => match &entry.object {
-                    Some(hash) => {
-                        let data = fs::read(objects_dir(&repo_abs).join(hash))?;
-                        if encode_hex(&Sha256::digest(&data)) != *hash {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Staged object hash mismatch: {}", rel)));
-                        }
-                        Some(data)
-                    }
-                    None => None,
-                },
-                None if head > 0 => Some(read_head_file(&repo_abs, head, &rel)?),
-                None => return Err(io::Error::new(io::ErrorKind::NotFound, format!("No staged or HEAD version for {}", rel))),
-            };
-            match bytes {
-                Some(data) => {
-                    if let Ok(meta) = fs::symlink_metadata(&target) {
-                        if meta.file_type().is_symlink() || meta.is_file() { fs::remove_file(&target)?; }
-                        else { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Cannot restore over a directory: {}", rel))); }
-                    }
-                    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-                    crate::tx::atomic_write(&target, &data)?;
+            match entries.get(&rel).map(|entry| entry.object.clone()) {
+                Some(Some(hash)) => {
+                    copy_verified_object(&repo_abs, &hash, &target)?;
                 }
-                None => match fs::remove_file(&target) {
+                Some(None) => match fs::remove_file(&target) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 },
+                None if head > 0 => {
+                    let data = read_head_file(&repo_abs, head, &rel)?;
+                    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+                    crate::tx::atomic_write(&target, &data)?;
+                }
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, format!("No staged or HEAD version for {}", rel))),
             }
         }
     }
