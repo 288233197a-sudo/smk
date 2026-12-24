@@ -127,7 +127,7 @@ pub fn cmd_tag(repo: &Path, name: Option<String>, rev: Option<String>) -> io::Re
     Ok(())
 }
 
-pub fn cmd_log(repo: &Path) -> io::Result<()> {
+pub fn cmd_log(repo: &Path, max_count: Option<usize>, oneline: bool) -> io::Result<()> {
     let refs = Refs::load(repo)?;
     let meta_path = repo.join("meta.tsv");
     if !meta_path.exists() {
@@ -137,7 +137,7 @@ pub fn cmd_log(repo: &Path) -> io::Result<()> {
     let content = fs::read_to_string(meta_path)?;
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
 
-    for line in lines.into_iter().rev() {
+    for line in lines.into_iter().rev().take(max_count.unwrap_or(usize::MAX)) {
         let parts: Vec<&str> = line.splitn(4, '\t').collect();
         if parts.len() == 4 {
             let epoch: u32 = parts[0].parse().unwrap_or(0);
@@ -157,7 +157,11 @@ pub fn cmd_log(repo: &Path) -> io::Result<()> {
                 }
             }
             let badge = if labels.is_empty() { String::new() } else { format!(" [{}]", labels.join(", ")) };
-            println!("v{}{} | ts:{} | ({}) {}", epoch, badge, ts, branch, msg);
+            if oneline {
+                println!("v{}{} {}", epoch, badge, msg);
+            } else {
+                println!("v{}{} | ts:{} | ({}) {}", epoch, badge, ts, branch, msg);
+            }
         }
     }
     Ok(())
