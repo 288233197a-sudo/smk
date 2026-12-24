@@ -26,14 +26,27 @@ fn git_style_cli_and_zero_copy_file_paths() {
     let clean = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).arg("status").output().unwrap();
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
     assert!(String::from_utf8_lossy(&clean.stdout).contains("working tree clean"));
+    let clean_short = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).args(["status", "--short"]).output().unwrap();
+    assert!(clean_short.status.success());
+    assert!(clean_short.stdout.is_empty(), "{}", String::from_utf8_lossy(&clean_short.stdout));
+
+    let history = Command::new(bin).arg("--repo").arg(&repo).args(["log", "--oneline", "-n", "1"]).output().unwrap();
+    assert!(history.status.success(), "{}", String::from_utf8_lossy(&history.stderr));
+    assert!(String::from_utf8_lossy(&history.stdout).contains("initial"));
 
     fs::write(project.join("README.md"), b"SMK changed CLI!!\n").unwrap();
     fs::write(project.join("untracked.txt"), b"new file").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("README.md", project.join("shortcut")).unwrap();
     let dirty = Command::new(bin).current_dir(&project).arg("--repo").arg(&repo).arg("status").arg("--short").output().unwrap();
     let dirty_text = String::from_utf8_lossy(&dirty.stdout);
     assert!(dirty.status.success(), "{}", String::from_utf8_lossy(&dirty.stderr));
     assert!(dirty_text.contains(" M README.md"), "{dirty_text}");
     assert!(dirty_text.contains("?? untracked.txt"), "{dirty_text}");
+    assert!(!dirty_text.contains("On branch"), "{dirty_text}");
+    assert!(!dirty_text.contains("Untracked files:"), "{dirty_text}");
+    #[cfg(unix)]
+    assert!(dirty_text.contains("?? shortcut"), "{dirty_text}");
 
     let switch = Command::new(bin).arg("--repo").arg(&repo).args(["switch", "-c", "feature"]).output().unwrap();
     assert!(switch.status.success(), "{}", String::from_utf8_lossy(&switch.stderr));
