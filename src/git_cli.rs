@@ -136,7 +136,7 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
                 if short { println!("{}{}", code, path); } else { println!("  staged: {}", path); }
             }
         }
-        let cwd = std::env::current_dir()?;
+        let cwd = std::env::current_dir()?.canonicalize()?;
         let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut work = BTreeSet::new();
         scan_worktree(&cwd, &repo_abs, "", &mut work)?;
@@ -167,7 +167,7 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
         }
     }
 
-    let cwd = std::env::current_dir()?;
+    let cwd = std::env::current_dir()?.canonicalize()?;
     let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut work = BTreeSet::new();
     scan_worktree(&cwd, &repo_abs, "", &mut work)?;
