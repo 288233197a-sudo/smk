@@ -70,7 +70,7 @@ fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
         match component {
-            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+            Component::Normal(p) => parts.push(p.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Non-UTF-8 paths are not supported by the staging index"))?.to_string()),
             Component::CurDir => {}
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Staged paths cannot contain '..' or absolute prefixes")),
         }
