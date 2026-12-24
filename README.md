@@ -70,7 +70,11 @@ SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
 
 ```bash
 smk status                 # compare the current directory with HEAD
-smk status --short         # Git-style porcelain status
+smk add README.md src/      # stage selected paths into the content-addressed index
+smk status --short         # staged + unstaged porcelain-like status
+smk reset README.md        # unstage a path (no args clears the index)
+smk rm old-file.txt        # stage a deletion and remove the working file
+smk commit -m "message"    # commit only staged content; unstaged edits remain
 smk status --porcelain      # stable machine-readable status
 smk log --oneline -n 10     # compact, limited history
 smk diff v1 v2 --name-status # A/M/D file list between DAG snapshots
