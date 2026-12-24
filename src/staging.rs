@@ -93,8 +93,13 @@ fn normalize_path(path: &Path, cwd: &Path) -> io::Result<String> {
         })?;
         let parent = path.parent().unwrap_or_else(|| Path::new(".")).canonicalize()?;
         let absolute = parent.join(name);
-        absolute.strip_prefix(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
-    } else { path };
+        absolute
+            .strip_prefix(cwd)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path must be inside the current working directory"))?
+            .to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
     let mut parts = Vec::new();
     for component in rel.components() {
         match component {
@@ -432,9 +437,11 @@ pub fn restore(repo: &Path, paths: &[PathBuf], staged: bool) -> io::Result<()> {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
+    use super::normalize_path;
+    use std::fs;
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[cfg(target_os = "macos")]
