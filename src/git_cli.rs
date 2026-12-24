@@ -75,10 +75,16 @@ impl Write for CompareWriter<'_> {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-fn file_matches_snapshot(repo: &Path, root: &[u8; 32], rel: &str, path: &Path) -> io::Result<bool> {
+fn file_matches_snapshot(
+    mmap: &Mmap,
+    index: &HashMap<[u8; 32], crate::smask::CasEntry>,
+    root: &[u8; 32],
+    rel: &str,
+    path: &Path,
+) -> io::Result<bool> {
     let mut file = File::open(path)?;
     let mut cmp = CompareWriter { file: &mut file, equal: true };
-    dag::read_virtual_file(repo, root, rel, 0, None, &mut cmp)?;
+    dag::read_virtual_file_from(mmap, index, root, rel, 0, None, &mut cmp)?;
     let mut extra = [0u8; 1];
     let has_extra = cmp.file.read(&mut extra)? != 0;
     Ok(cmp.equal && !has_extra)
@@ -89,7 +95,7 @@ fn scan_worktree(root: &Path, repo_abs: &Path, prefix: &str, files: &mut BTreeSe
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" || name == ".smk" || name == "target" {
+        if name == ".git" || name == ".smk" {
             continue;
         }
         let path = entry.path();
@@ -144,9 +150,9 @@ pub fn status(repo: &Path, short: bool) -> io::Result<()> {
     let mut deleted = Vec::new();
     for (rel, _size) in &tracked {
         let path = cwd.join(rel);
-        if !path.is_file() {
+        if !fs::symlink_metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
             deleted.push(rel.clone());
-        } else if !file_matches_snapshot(repo, &root_hash, rel, &path)? {
+        } else if !file_matches_snapshot(&mmap, &index, &root_hash, rel, &path)? {
             modified.push(rel.clone());
         }
     }
