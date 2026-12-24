@@ -185,7 +185,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
+pub fn atomic_replace(tmp_path: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(tmp_path, target) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
