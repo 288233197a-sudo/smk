@@ -1040,7 +1040,7 @@ freed += e.len as u64;
 new_pack.flush()?;
 drop(new_pack);
 drop(old_mmap);
-fs::rename(&tmp_path, repo.join("cas.pack"))?;
+tx::atomic_replace(&tmp_path, &repo.join("cas.pack"))?;
 save_index(repo, &new_idx)?;
 for mut m in masks {
 for (h, e) in &mut m.dict {
