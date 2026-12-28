@@ -1188,7 +1188,7 @@ fn cmd_doctor(repo: &Path, deep: bool) -> io::Result<()> {
     let lock = repo.join("repo.lock").exists();
     println!("[{}] Transaction lock — {}", if lock { "WARN" } else { "OK" }, if lock { "repo.lock exists; repository may be in use or recovery may be needed" } else { "no lock file" });
     if lock { failures += 1; }
-    let wal = repo.join("repo.wal").exists() || repo.join("repo.wal.tmp").exists();
+    let wal = repo.join("wal.log").exists() || repo.join("wal.log.tmp").exists();
     println!("[{}] WAL — {}", if wal { "WARN" } else { "OK" }, if wal { "transaction journal present; inspect before modifying repository" } else { "no pending journal" });
     if wal { failures += 1; }
 
