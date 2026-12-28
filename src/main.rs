@@ -46,9 +46,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    #[command(alias = "create")]
+    #[command(visible_alias = "create")]
     Init,
-    #[command(alias = "snapshot")]
+    #[command(visible_alias = "snapshot")]
     Snap {
         input: Option<PathBuf>,
         #[arg(short, long, default_value = "snapshot")]
@@ -56,55 +56,55 @@ enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
-    #[command(alias = "stage")]
+    #[command(visible_alias = "stage")]
     Add {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    #[command(alias = "unstage")]
+    #[command(visible_alias = "unstage")]
     Reset {
         paths: Vec<PathBuf>,
     },
-    #[command(alias = "save")]
+    #[command(visible_alias = "save")]
     Commit {
         #[arg(short, long)]
         message: String,
     },
-    #[command(alias = "restore-file")]
+    #[command(visible_alias = "restore-file")]
     Restore {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         #[arg(long)]
         staged: bool,
     },
-    #[command(alias = "cat")]
+    #[command(visible_alias = "cat")]
     Stream {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    #[command(alias = "export")]
+    #[command(visible_alias = "export")]
     Checkout {
         rev: String,
         output: PathBuf,
     },
-    #[command(alias = "combine")]
+    #[command(visible_alias = "combine")]
     Merge {
         source: String,
         #[arg(long, help = "Conflict resolution strategy: ours | theirs")]
         strategy: Option<String>,
     },
-    #[command(alias = "transplant")]
+    #[command(visible_alias = "transplant")]
     Rebase {
         rev: String,
         #[arg(long)]
         onto: String,
     },
-    #[command(alias = "compare")]
+    #[command(visible_alias = "compare")]
     Diff {
         rev1: String,
         rev2: String,
@@ -113,54 +113,54 @@ enum Commands {
         #[arg(long)]
         name_status: bool,
     },
-    #[command(alias = "branches")]
+    #[command(visible_alias = "branches")]
     Branch {
         name: Option<String>,
         #[arg(short, long)]
         switch: bool,
     },
-    #[command(alias = "tags")]
+    #[command(visible_alias = "tags")]
     Tag {
         name: Option<String>,
         rev: Option<String>,
     },
-    #[command(alias = "history")]
+    #[command(visible_alias = "history")]
     Log {
         #[arg(short = 'n', long = "max-count")]
         max_count: Option<usize>,
         #[arg(long)]
         oneline: bool,
     },
-    #[command(alias = "st")]
+    #[command(visible_alias = "st")]
     Status {
         #[arg(short, long)]
         short: bool,
         #[arg(long)]
         porcelain: bool,
     },
-    #[command(alias = "sw")]
+    #[command(visible_alias = "sw")]
     Switch {
         branch: String,
         #[arg(short = 'c', long)]
         create: bool,
     },
-    #[command(alias = "inspect")]
+    #[command(visible_alias = "inspect")]
     Show {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    #[command(alias = "resolve")]
+    #[command(visible_alias = "resolve")]
     RevParse {
         rev: String,
     },
-    #[command(alias = "tree")]
+    #[command(visible_alias = "tree")]
     LsTree {
         #[arg(default_value = "HEAD")]
         rev: String,
         #[arg(short, long)]
         recursive: bool,
     },
-    #[command(alias = "cat-file-stream")]
+    #[command(visible_alias = "cat-file-stream")]
     CatFile {
         rev: String,
         path: String,
@@ -169,9 +169,9 @@ enum Commands {
         #[arg(long)]
         len: Option<u64>,
     },
-    #[command(alias = "statistics")]
+    #[command(visible_alias = "statistics")]
     Stats,
-    #[command(alias = "read-file")]
+    #[command(visible_alias = "read-file")]
     Read {
         rev: String,
         file: String,
@@ -180,33 +180,33 @@ enum Commands {
         #[arg(long)]
         len: Option<u64>,
     },
-    #[command(alias = "prune")]
+    #[command(visible_alias = "prune")]
     Gc,
-    #[command(alias = "import")]
+    #[command(visible_alias = "import")]
     ImportGit {
         git_repo: PathBuf,
     },
-    #[command(alias = "upload")]
+    #[command(visible_alias = "upload")]
     Push {
         remote: String,
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-    #[command(alias = "fetch")]
+    #[command(visible_alias = "fetch")]
     Pull {
         remote: String,
         version: u32,
         #[arg(short, long, default_value_t = 4)]
         jobs: usize,
     },
-    #[command(alias = "mount-fs")]
+    #[command(visible_alias = "mount-fs")]
     Mount {
         #[arg(default_value = "HEAD")]
         rev: String,
         #[arg(short, long, default_value_t = 8085)]
         port: u16,
     },
-    #[command(alias = "ui")]
+    #[command(visible_alias = "ui")]
     Web {
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
@@ -220,20 +220,20 @@ enum Commands {
         #[arg(long, help = "Verify SHA-256 of existing peer objects during sync")]
         verify: bool,
     },
-    #[command(alias = "server")]
+    #[command(visible_alias = "server")]
     Serve,
     /// Diagnose the SMK installation and selected repository.
-    #[command(alias = "diagnose")]
+    #[command(visible_alias = "diagnose")]
     Doctor {
         /// Read and SHA-256 verify every indexed CAS object (can take time).
         #[arg(long)]
         deep: bool,
     },
     /// Show SMK version, platform, and selected repository summary.
-    #[command(alias = "about")]
+    #[command(visible_alias = "about")]
     Info,
     /// Check for and install the latest official GitHub release.
-    #[command(alias = "upgrade")]
+    #[command(visible_alias = "upgrade")]
     Update {
         /// Check for a newer release without installing it.
         #[arg(long, conflicts_with = "cargo")]
