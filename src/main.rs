@@ -1151,8 +1151,8 @@ fn cmd_doctor(repo: &Path, deep: bool) -> io::Result<()> {
         format!("{} indexed objects; {} invalid ranges; pack {} bytes", index.len(), bad_ranges, pack_len), &mut failures);
 
     let versions = get_versions(repo)?;
-    doctor_check("Snapshots", !versions.is_empty(),
-        format!("{} snapshot(s)", versions.len()), &mut failures);
+    println!("[OK] Snapshots — {} snapshot(s){}", versions.len(),
+        if versions.is_empty() { " (valid empty repository)" } else { "" });
     let mut invalid_masks = 0usize;
     let mut mask_objects_missing = 0usize;
     for version in &versions {
@@ -1173,8 +1173,11 @@ fn cmd_doctor(repo: &Path, deep: bool) -> io::Result<()> {
     match Refs::load(repo) {
         Ok(refs) => {
             let head_exists = refs.branches.contains_key(&refs.head);
-            doctor_check("HEAD branch", head_exists,
-                if head_exists { format!("{} -> v{}", refs.head, refs.branches[&refs.head]) } else { format!("branch '{}' is not present", refs.head) }, &mut failures);
+            let unborn = versions.is_empty() && refs.branches.is_empty();
+            doctor_check("HEAD branch", head_exists || unborn,
+                if head_exists { format!("{} -> v{}", refs.head, refs.branches[&refs.head]) }
+                else if unborn { format!("{} (unborn; no snapshots yet)", refs.head) }
+                else { format!("branch '{}' is not present", refs.head) }, &mut failures);
             let mut broken_refs = 0usize;
             for version in refs.branches.values().chain(refs.tags.values()) {
                 if !mask_path(repo, *version).is_file() { broken_refs += 1; }
