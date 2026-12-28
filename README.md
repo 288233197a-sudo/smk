@@ -67,7 +67,7 @@ You do not need to install Rust or Cargo to use SMK. Download a ready-to-run bin
 
 Use the Cargo installation below only if you prefer to build SMK from source.
 
-## Git-style command surface (26.4.13)
+## Git-style command surface (26.4.14)
 
 SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
 
@@ -92,13 +92,24 @@ smk ls-tree HEAD -r        # list the Merkle tree
 smk cat-file HEAD README.md # stream one virtual file
 ```
 
+### Diagnostics
+
+```bash
+smk info                         # version, platform, and selected repository summary
+smk doctor                       # installation + repository diagnostics
+smk --repo ./data/project.smk doctor
+smk doctor --deep                # verify every indexed CAS object with SHA-256
+```
+
+`doctor` checks the SMK runtime, repository layout, CAS index bounds, snapshot manifests, refs, transaction lock, and WAL journal. Deep verification reads and hashes every indexed object and may take time on large repositories. An initialized repository with no snapshots is a valid empty repository.
+
 SMK supports both direct snapshots (`snap`) and staged commits (`add` + `commit`). The staging index stores immutable content-addressed file copies; the current staged-commit implementation assembles a temporary checkout before writing the next Merkle DAG snapshot. Reads from existing CAS objects retain the mmap-backed zero-copy path for uncompressed data. The staging-to-DAG path is being optimized to reuse unchanged subtrees without materializing the full base tree.
 
 ## License
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.13)
+## Highlights (v26.4.14)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
 * **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
