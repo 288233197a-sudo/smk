@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 
 const API: &str = "https://api.github.com/repos/288233197a-sudo/smk/releases/latest";
 
@@ -128,7 +128,7 @@ pub fn run(check: bool, cargo: bool) -> io::Result<()> {
 
     #[cfg(windows)]
     {
-        let exe = executable.to_string_lossy().replace(''', "''");
+        let exe = executable.to_string_lossy().replace('\\'', "''");
         let tmp = temp_path.to_string_lossy().replace(''', "''");
         let script = format!(
             "$p={}; while (Get-Process -Id $p -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 250 }}; Move-Item -LiteralPath '{}' -Destination '{}' -Force",
@@ -136,7 +136,7 @@ pub fn run(check: bool, cargo: bool) -> io::Result<()> {
         );
         Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .spawn().map_err(|e| err(format!("Cannot start Windows replacement helper: {e}")))?;
         println!("[smk] Download complete. The updater will replace smk.exe after this process exits.");
         return Ok(());
