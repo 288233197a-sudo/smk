@@ -128,8 +128,8 @@ pub fn run(check: bool, cargo: bool) -> io::Result<()> {
 
     #[cfg(windows)]
     {
-        let exe = executable.to_string_lossy().replace('\\'', "''");
-        let tmp = temp_path.to_string_lossy().replace(''', "''");
+        let exe = executable.to_string_lossy().replace('\'', "''");
+        let tmp = temp_path.to_string_lossy().replace('\'', "''");
         let script = format!(
             "$p={}; while (Get-Process -Id $p -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 250 }}; Move-Item -LiteralPath '{}' -Destination '{}' -Force",
             std::process::id(), tmp, exe
