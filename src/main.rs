@@ -12,6 +12,7 @@ mod smask;
 mod tree;
 mod web;
 mod staging;
+mod update;
 
 use clap::{Parser, Subcommand};
 use delta::{apply_delta, encode_delta, should_use_patch, similarity_score, similarity_sketch};
@@ -45,7 +46,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(alias = "create")]
     Init,
+    #[command(alias = "snapshot")]
     Snap {
         input: Option<PathBuf>,
         #[arg(short, long, default_value = "snapshot")]
@@ -53,45 +56,55 @@ enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
+    #[command(alias = "stage")]
     Add {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    #[command(alias = "remove")]
     Rm {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    #[command(alias = "unstage")]
     Reset {
         paths: Vec<PathBuf>,
     },
+    #[command(alias = "save")]
     Commit {
         #[arg(short, long)]
         message: String,
     },
+    #[command(alias = "restore-file")]
     Restore {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         #[arg(long)]
         staged: bool,
     },
+    #[command(alias = "cat")]
     Stream {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
+    #[command(alias = "export")]
     Checkout {
         rev: String,
         output: PathBuf,
     },
+    #[command(alias = "combine")]
     Merge {
         source: String,
         #[arg(long, help = "Conflict resolution strategy: ours | theirs")]
         strategy: Option<String>,
     },
+    #[command(alias = "transplant")]
     Rebase {
         rev: String,
         #[arg(long)]
         onto: String,
     },
+    #[command(alias = "compare")]
     Diff {
         rev1: String,
         rev2: String,
@@ -100,45 +113,54 @@ enum Commands {
         #[arg(long)]
         name_status: bool,
     },
+    #[command(alias = "branches")]
     Branch {
         name: Option<String>,
         #[arg(short, long)]
         switch: bool,
     },
+    #[command(alias = "tags")]
     Tag {
         name: Option<String>,
         rev: Option<String>,
     },
+    #[command(alias = "history")]
     Log {
         #[arg(short = 'n', long = "max-count")]
         max_count: Option<usize>,
         #[arg(long)]
         oneline: bool,
     },
+    #[command(alias = "st")]
     Status {
         #[arg(short, long)]
         short: bool,
         #[arg(long)]
         porcelain: bool,
     },
+    #[command(alias = "sw")]
     Switch {
         branch: String,
         #[arg(short = 'c', long)]
         create: bool,
     },
+    #[command(alias = "inspect")]
     Show {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
+    #[command(alias = "resolve")]
     RevParse {
         rev: String,
     },
+    #[command(alias = "tree")]
     LsTree {
         #[arg(default_value = "HEAD")]
         rev: String,
         #[arg(short, long)]
         recursive: bool,
     },
+    #[command(alias = "cat-file-stream")]
     CatFile {
         rev: String,
         path: String,
@@ -147,7 +169,9 @@ enum Commands {
         #[arg(long)]
         len: Option<u64>,
     },
+    #[command(alias = "statistics")]
     Stats,
+    #[command(alias = "read-file")]
     Read {
         rev: String,
         file: String,
@@ -156,27 +180,33 @@ enum Commands {
         #[arg(long)]
         len: Option<u64>,
     },
+    #[command(alias = "prune")]
     Gc,
+    #[command(alias = "import")]
     ImportGit {
         git_repo: PathBuf,
     },
+    #[command(alias = "upload")]
     Push {
         remote: String,
         #[arg(default_value = "HEAD")]
         rev: String,
     },
+    #[command(alias = "fetch")]
     Pull {
         remote: String,
         version: u32,
         #[arg(short, long, default_value_t = 4)]
         jobs: usize,
     },
+    #[command(alias = "mount-fs")]
     Mount {
         #[arg(default_value = "HEAD")]
         rev: String,
         #[arg(short, long, default_value_t = 8085)]
         port: u16,
     },
+    #[command(alias = "ui")]
     Web {
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
@@ -190,15 +220,28 @@ enum Commands {
         #[arg(long, help = "Verify SHA-256 of existing peer objects during sync")]
         verify: bool,
     },
+    #[command(alias = "server")]
     Serve,
     /// Diagnose the SMK installation and selected repository.
+    #[command(alias = "diagnose")]
     Doctor {
         /// Read and SHA-256 verify every indexed CAS object (can take time).
         #[arg(long)]
         deep: bool,
     },
     /// Show SMK version, platform, and selected repository summary.
+    #[command(alias = "about")]
     Info,
+    /// Check for and install the latest official GitHub release.
+    #[command(alias = "upgrade")]
+    Update {
+        /// Check for a newer release without installing it.
+        #[arg(long, conflicts_with = "cargo")]
+        check: bool,
+        /// Reinstall the latest source from GitHub using Cargo.
+        #[arg(long, conflicts_with = "check")]
+        cargo: bool,
+    },
 }
 
 fn build_gear_table() -> [u64; 256] {
@@ -1307,6 +1350,7 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
         Commands::Serve => net::cmd_serve(&cli.repo),
         Commands::Doctor { deep } => cmd_doctor(&cli.repo, deep),
         Commands::Info => cmd_info(&cli.repo),
+        Commands::Update { check, cargo } => update::run(check, cargo),
         Commands::Stats => stats::cmd_stats(&cli.repo),
         Commands::Read { rev, file, offset, len } => {
             let v = r.resolve(&rev)?;
