@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>smk</id>
+    <version>26.4.16</version>
+    <title>SMK - Content-Addressable Version Control</title>
+    <authors>288233197a-sudo</authors>
+    <owners>288233197a-sudo</owners>
+    <projectUrl>https://github.com/288233197a-sudo/smk</projectUrl>
+    <packageSourceUrl>https://github.com/288233197a-sudo/smk/tree/main/packaging/chocolatey</packageSourceUrl>
+    <licenseUrl>https://github.com/288233197a-sudo/smk/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>SMK is a Rust-based, content-addressable version control system with streaming workflows and no required working tree. This package installs the portable 64-bit Windows command-line executable.</description>
+    <summary>Portable Windows CLI for SMK version control.</summary>
+    <tags>smk vcs version-control cli rust portable</tags>
+    <releaseNotes>https://github.com/288233197a-sudo/smk/releases/tag/v26.4.16</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

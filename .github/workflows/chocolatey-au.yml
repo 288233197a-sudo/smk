@@ -1,0 +1,34 @@
+name: Chocolatey AU
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chocolatey-au
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: windows-latest
+    steps:
+      - name: Check out SMK
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update and publish Chocolatey package
+        uses: chocolatey-community/chocolatey-au-action@1.0
+        with:
+          package-paths: packaging/chocolatey
+          push: true
+          api-key: ${{ secrets.CHOCO_API_KEY }}
+          test-install: true
+          commit-changes: true
+          commit-message: 'chore(chocolatey): update SMK package [skip ci]'
