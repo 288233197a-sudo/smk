@@ -1100,7 +1100,7 @@ fn cmd_doctor(repo: &Path, deep: bool) -> io::Result<()> {
     println!("Platform: {} / {}", env::consts::OS, env::consts::ARCH);
     doctor_check("Executable", true, "running", &mut failures);
     let cargo = Command::new("cargo").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
-    doctor_check("Cargo", cargo, if cargo { "available" } else { "not found (optional)" }, &mut failures);
+    println!("[INFO] Cargo — {}", if cargo { "available" } else { "not found (optional; required only for cargo install)" });
     let git = Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
     println!("[INFO] Git — {}", if git { "available" } else { "not found (optional)" });
     let ssh = Command::new("ssh").arg("-V").output().map(|o| o.status.success()).unwrap_or(false);
@@ -1242,7 +1242,7 @@ fn cmd_info(repo: &Path) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
 let cli = Cli::parse();
-    if !matches!(cli.command, Commands::Doctor { .. }) && cli.repo.exists() && !cli.repo.join("repo.lock").exists() { tx::recover_if_dirty(&cli.repo)?; }
+    if !matches!(&cli.command, Commands::Doctor { .. }) && cli.repo.exists() && !cli.repo.join("repo.lock").exists() { tx::recover_if_dirty(&cli.repo)?; }
 let r = Refs::load(&cli.repo).unwrap_or_else(|_| Refs {
 head: "main".into(),
 branches: Default::default(),
