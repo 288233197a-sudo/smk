@@ -33,7 +33,7 @@ const MAX_CHUNK: usize = 256 * 1024;
 #[command(
     name = "smk",
     bin_name = "smk",
-    version = "26.4.13",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Zero-copy streaming content-addressable version control without working trees"
 )]
 struct Cli {
@@ -191,6 +191,14 @@ enum Commands {
         verify: bool,
     },
     Serve,
+    /// Diagnose the SMK installation and selected repository.
+    Doctor {
+        /// Read and SHA-256 verify every indexed CAS object (can take time).
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Show SMK version, platform, and selected repository summary.
+    Info,
 }
 
 fn build_gear_table() -> [u64; 256] {
@@ -1078,9 +1086,163 @@ child.wait()?;
 }
 Ok(())
 }
+
+fn doctor_check(label: &str, ok: bool, detail: impl AsRef<str>, failures: &mut usize) {
+    println!("[{}] {} — {}", if ok { "OK" } else { "FAIL" }, label, detail.as_ref());
+    if !ok { *failures += 1; }
+}
+
+fn cmd_doctor(repo: &Path, deep: bool) -> io::Result<()> {
+    use std::env;
+    let mut failures = 0usize;
+    println!("SMK Doctor");
+    println!("Version: {}", env!("CARGO_PKG_VERSION"));
+    println!("Platform: {} / {}", env::consts::OS, env::consts::ARCH);
+    doctor_check("Executable", true, "running", &mut failures);
+    let cargo = Command::new("cargo").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    doctor_check("Cargo", cargo, if cargo { "available" } else { "not found (optional)" }, &mut failures);
+    let git = Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    println!("[INFO] Git — {}", if git { "available" } else { "not found (optional)" });
+    let ssh = Command::new("ssh").arg("-V").output().map(|o| o.status.success()).unwrap_or(false);
+    println!("[INFO] SSH — {}", if ssh { "available" } else { "not found (needed for push/pull)" });
+
+    println!("\nRepository: {}", repo.display());
+    if !repo.exists() {
+        doctor_check("Repository directory", false, "path does not exist; run 'smk init' or pass --repo", &mut failures);
+        println!("\nResult: {} issue(s)", failures);
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("SMK doctor found {} issue(s)", failures)));
+    }
+    doctor_check("Repository directory", repo.is_dir(), "directory", &mut failures);
+    if !repo.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "repository path is not a directory"));
+    }
+
+    let required = ["cas.pack", "cas.idx", "refs.tsv", "masks"];
+    for name in required {
+        let path = repo.join(name);
+        let exists = path.exists();
+        let kind_ok = if name == "masks" { path.is_dir() } else { path.is_file() };
+        doctor_check(&format!("Repository file: {}", name), exists && kind_ok,
+            if exists && kind_ok { "present" } else { "missing or wrong file type" }, &mut failures);
+    }
+    if !repo.join("cas.pack").is_file() || !repo.join("cas.idx").is_file() || !repo.join("masks").is_dir() {
+        println!("\nResult: {} issue(s)", failures);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "repository structure is incomplete"));
+    }
+
+    let pack_len = fs::metadata(repo.join("cas.pack"))?.len();
+    let idx_bytes = fs::read(repo.join("cas.idx"))?;
+    let idx_aligned = idx_bytes.len() % 44 == 0;
+    doctor_check("CAS index format", idx_aligned,
+        format!("{} bytes; record size 44 bytes", idx_bytes.len()), &mut failures);
+    if !idx_aligned {
+        println!("\nResult: {} issue(s)", failures);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "cas.idx has a truncated record"));
+    }
+    let index = load_index(repo)?;
+    let mut bad_ranges = 0usize;
+    for entry in index.values() {
+        let len = (entry.len & !COMPRESSED_FLAG) as u64;
+        if entry.offset.checked_add(len).map(|end| end <= pack_len) != Some(true) {
+            bad_ranges += 1;
+        }
+    }
+    doctor_check("CAS object ranges", bad_ranges == 0,
+        format!("{} indexed objects; {} invalid ranges; pack {} bytes", index.len(), bad_ranges, pack_len), &mut failures);
+
+    let versions = get_versions(repo)?;
+    doctor_check("Snapshots", !versions.is_empty(),
+        format!("{} snapshot(s)", versions.len()), &mut failures);
+    let mut invalid_masks = 0usize;
+    let mut mask_objects_missing = 0usize;
+    for version in &versions {
+        match Smask::from_file(&mask_path(repo, *version)) {
+            Ok(mask) => {
+                for (hash, _) in &mask.dict {
+                    if !index.contains_key(hash) { mask_objects_missing += 1; }
+                }
+            }
+            Err(_) => invalid_masks += 1,
+        }
+    }
+    doctor_check("Snapshot manifests", invalid_masks == 0,
+        format!("{} checked; {} unreadable", versions.len(), invalid_masks), &mut failures);
+    doctor_check("Manifest references", mask_objects_missing == 0,
+        format!("{} references to objects absent from cas.idx", mask_objects_missing), &mut failures);
+
+    match Refs::load(repo) {
+        Ok(refs) => {
+            let head_exists = refs.branches.contains_key(&refs.head);
+            doctor_check("HEAD branch", head_exists,
+                if head_exists { format!("{} -> v{}", refs.head, refs.branches[&refs.head]) } else { format!("branch '{}' is not present", refs.head) }, &mut failures);
+            let mut broken_refs = 0usize;
+            for version in refs.branches.values().chain(refs.tags.values()) {
+                if !mask_path(repo, *version).is_file() { broken_refs += 1; }
+            }
+            doctor_check("Branches and tags", broken_refs == 0,
+                format!("{} branch(es), {} tag(s), {} missing target(s)", refs.branches.len(), refs.tags.len(), broken_refs), &mut failures);
+        }
+        Err(err) => doctor_check("refs.tsv", false, err.to_string(), &mut failures),
+    }
+
+    let lock = repo.join("repo.lock").exists();
+    println!("[{}] Transaction lock — {}", if lock { "WARN" } else { "OK" }, if lock { "repo.lock exists; repository may be in use or recovery may be needed" } else { "no lock file" });
+    if lock { failures += 1; }
+    let wal = repo.join("repo.wal").exists() || repo.join("repo.wal.tmp").exists();
+    println!("[{}] WAL — {}", if wal { "WARN" } else { "OK" }, if wal { "transaction journal present; inspect before modifying repository" } else { "no pending journal" });
+    if wal { failures += 1; }
+
+    if deep && bad_ranges == 0 {
+        match map_pack(repo)? {
+            Some(mmap) => {
+                let mut corrupt = 0usize;
+                for (hash, entry) in &index {
+                    if read_cas_verified(&mmap, *entry, hash).is_err() { corrupt += 1; }
+                }
+                doctor_check("Deep SHA-256 verification", corrupt == 0,
+                    format!("{} object(s) checked; {} corrupt", index.len(), corrupt), &mut failures);
+            }
+            None if index.is_empty() => doctor_check("Deep SHA-256 verification", true, "empty CAS pack", &mut failures),
+            None => doctor_check("Deep SHA-256 verification", false, "index is non-empty but CAS pack is empty", &mut failures),
+        }
+    } else if deep {
+        println!("[SKIP] Deep SHA-256 verification — invalid object ranges must be fixed first");
+    } else {
+        println!("[INFO] Deep verification — skipped; run 'smk doctor --deep' to hash all CAS objects");
+    }
+
+    println!("\nResult: {} issue(s)", failures);
+    if failures == 0 { Ok(()) } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, format!("SMK doctor found {} issue(s)", failures)))
+    }
+}
+
+fn cmd_info(repo: &Path) -> io::Result<()> {
+    println!("SMK {}", env!("CARGO_PKG_VERSION"));
+    println!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    println!("Repository: {}", repo.display());
+    if !repo.is_dir() {
+        println!("Repository status: not initialized");
+        return Ok(());
+    }
+    let pack = fs::metadata(repo.join("cas.pack")).map(|m| m.len()).unwrap_or(0);
+    let index = load_index(repo).unwrap_or_default();
+    let versions = get_versions(repo).unwrap_or_default();
+    let refs = Refs::load(repo).ok();
+    println!("Repository status: initialized");
+    println!("Snapshots: {}", versions.len());
+    println!("CAS objects: {}", index.len());
+    println!("CAS pack: {} bytes", pack);
+    if let Some(refs) = refs {
+        println!("HEAD: {}{}", refs.head, refs.branches.get(&refs.head).map(|v| format!(" -> v{}", v)).unwrap_or_default());
+        println!("Branches: {}; tags: {}", refs.branches.len(), refs.tags.len());
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
 let cli = Cli::parse();
-    if cli.repo.exists() && !cli.repo.join("repo.lock").exists() { tx::recover_if_dirty(&cli.repo)?; }
+    if !matches!(cli.command, Commands::Doctor { .. }) && cli.repo.exists() && !cli.repo.join("repo.lock").exists() { tx::recover_if_dirty(&cli.repo)?; }
 let r = Refs::load(&cli.repo).unwrap_or_else(|_| Refs {
 head: "main".into(),
 branches: Default::default(),
@@ -1140,6 +1302,8 @@ Commands::Federate { action, peer, verify } => match action.as_str() {
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown federate action: use add | list | sync")),
         },
         Commands::Serve => net::cmd_serve(&cli.repo),
+        Commands::Doctor { deep } => cmd_doctor(&cli.repo, deep),
+        Commands::Info => cmd_info(&cli.repo),
         Commands::Stats => stats::cmd_stats(&cli.repo),
         Commands::Read { rev, file, offset, len } => {
             let v = r.resolve(&rev)?;
