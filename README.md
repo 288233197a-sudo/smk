@@ -67,7 +67,7 @@ You do not need to install Rust or Cargo to use SMK. Download a ready-to-run bin
 
 Use the Cargo installation below only if you prefer to build SMK from source.
 
-## Git-style command surface (26.4.14)
+## Git-style command surface (26.4.15)
 
 SMK keeps its snapshot/CAS model while exposing familiar Git-style commands:
 
@@ -109,7 +109,7 @@ SMK supports both direct snapshots (`snap`) and staged commits (`add` + `commit`
 
 MIT OR Apache-2.0
 
-## Highlights (v26.4.14)
+## Highlights (v26.4.15)
 
 * **Merkle DAG & Inline Deltas:** Content-addressed trees with 4x16 MinHash PATCH deltas and fast subtree diffing.
 * **True 3-Way DAG Merge:** Multi-parent ancestry graph (`parents.tsv`) with shortest-distance LCA resolution, delete/modify conflict detection, and standard conflict markers.
