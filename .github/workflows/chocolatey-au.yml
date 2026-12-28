@@ -20,9 +20,11 @@ jobs:
     steps:
       - name: Check out SMK
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Update and publish Chocolatey package
-        uses: chocolatey-community/chocolatey-au-action@v2.0
+        uses: chocolatey-community/chocolatey-au-action@1.0
         with:
           package-paths: packaging/chocolatey
           push: true
