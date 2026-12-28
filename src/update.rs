@@ -4,7 +4,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const REPO: &str = "288233197a-sudo/smk";
 const API: &str = "https://api.github.com/repos/288233197a-sudo/smk/releases/latest";
 
 fn err(message: impl Into<String>) -> io::Error {
